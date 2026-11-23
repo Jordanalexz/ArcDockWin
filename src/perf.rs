@@ -211,6 +211,11 @@ fn collect(sample: Arc<Mutex<Sample>>, stop: Arc<AtomicBool>, hwnd: isize) {
         if let Some(n) = &nvml {
             s.gpu_temp = n.read();
         }
+        // CPU sem sensor no ADL (Ryzen sem vídeo integrado, Intel): LibreHardwareMonitor, se
+        // estiver aberto com o servidor web. Fechado, a conexão local falha na hora.
+        if s.cpu_temp.is_none() {
+            s.cpu_temp = lhm_cpu_temp();
+        }
         *sample.lock().unwrap() = s;
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as _)), crate::control::WM_UPDATE, WPARAM(0), LPARAM(0));
@@ -427,6 +432,58 @@ impl Drop for Adl {
             let _ = FreeLibrary(self.lib);
         }
     }
+}
+
+/// Porta padrão do servidor web do LibreHardwareMonitor (Options → Remote Web Server).
+const LHM_PORT: u16 = 8085;
+
+/// Temperatura da CPU lida do LibreHardwareMonitor (`/data.json` do servidor web dele). Ele lê
+/// o sensor real com o driver próprio, coisa que um programa comum não consegue nos Ryzen sem
+/// vídeo integrado. LHM fechado ou com o servidor desligado: a conexão local falha na hora.
+fn lhm_cpu_temp() -> Option<f64> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], LHM_PORT));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    s.write_all(b"GET /data.json HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut body = Vec::new();
+    s.read_to_end(&mut body).ok()?;
+    lhm_parse(&String::from_utf8_lossy(&body))
+}
+
+/// Acha os sensores de temperatura da CPU no JSON do LHM e devolve Tctl/Tdie (AMD) ou Package
+/// (Intel); senão, o primeiro. Os sensores são folhas (`"Children":[]`), então o objeto vai do
+/// `{` antes do SensorId até o `}` depois. "Value" vem no formato do idioma: "42,4 °C".
+fn lhm_parse(json: &str) -> Option<f64> {
+    let field = |obj: &str, key: &str| -> Option<String> {
+        let pat = format!("\"{key}\":\"");
+        let a = obj.find(&pat)? + pat.len();
+        let b = obj[a..].find('"')?;
+        Some(obj[a..a + b].to_string())
+    };
+    let mut first = None;
+    for (i, _) in json.match_indices("\"SensorId\":\"/") {
+        let Some(start) = json[..i].rfind('{') else { continue };
+        let Some(end) = json[i..].find('}').map(|e| i + e) else { continue };
+        let obj = &json[start..end];
+        let Some(id) = field(obj, "SensorId") else { continue };
+        if !(id.starts_with("/amdcpu/") || id.starts_with("/intelcpu/")) || !id.contains("/temperature/") {
+            continue;
+        }
+        let Some(value) = field(obj, "Value") else { continue };
+        let num: String = value.chars().take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-')).collect();
+        let Ok(t) = num.replace(',', ".").parse::<f64>() else { continue };
+        if !(1.0..150.0).contains(&t) {
+            continue;
+        }
+        let name = field(obj, "Text").unwrap_or_default();
+        if name.contains("Tctl") || name.contains("Package") {
+            return Some(t);
+        }
+        first.get_or_insert(t);
+    }
+    first
 }
 
 /// NVIDIA Management Library (vem com o driver GeForce).
