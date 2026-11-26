@@ -1,7 +1,7 @@
 //! Prévia das janelas de um app no dock: ao parar o mouse sobre o ícone de um app com duas ou
 //! mais janelas (ex.: dois Explorers, um em Imagens e outro em Downloads), abre uma faixa acima
 //! do ícone com uma miniatura ao vivo (DWM) e o título de cada janela. Clicar numa miniatura
-//! traz aquela janela para frente.
+//! traz aquela janela para frente; o X no canto do título (aparece com o mouse em cima) fecha a janela.
 //!
 //! O dock avisa onde o mouse está ([`hover`], [`dock_left`], [`dismiss`]); a janela da prévia
 //! tem um timer próprio que decide quando abrir (depois de uma pequena espera) e quando fechar
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect, GetMonitorInfoW, HBRUSH, HGDIOBJ,
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, BitBlt, GetStockObject,
@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
     GetCursorPos, GetWindowRect, GetWindowTextW, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IsWindow,
     KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, SW_HIDE, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONUP,
+    PostMessageW, SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, SW_HIDE, WM_CLOSE, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, DI_NORMAL,
 };
@@ -55,6 +55,8 @@ const THUMB_H: i32 = 126;
 const TILE_PAD: i32 = 8;
 const RADIUS: i32 = 10;
 const ABOVE_ICON: i32 = 6;
+/// Botão de fechar no canto direito do título.
+const CLOSE_SZ: i32 = 22;
 
 /// O que o dock está apontando: um app com 2+ janelas.
 #[derive(Clone)]
@@ -85,6 +87,8 @@ struct State {
     anchor: POINT,
     tiles: Vec<Tile>,
     hot: Option<usize>,
+    /// O mouse está sobre o X do bloco `hot`.
+    hot_close: bool,
     outside_since: Option<Instant>,
     tracking: bool,
     light: bool,
@@ -210,6 +214,7 @@ fn ensure() {
                     anchor: POINT::default(),
                     tiles: Vec::new(),
                     hot: None,
+                    hot_close: false,
                     outside_since: None,
                     tracking: false,
                     light: false,
@@ -302,6 +307,7 @@ fn hide() {
         s.open = false;
         s.tiles.clear();
         s.hot = None;
+        s.hot_close = false;
         s.outside_since = None;
         s.since = Instant::now();
     });
@@ -355,6 +361,7 @@ fn show(t: &Target) {
             s.scale = scale;
             s.light = crate::light_theme();
             s.hot = None;
+            s.hot_close = false;
             s.outside_since = None;
         });
 
@@ -404,6 +411,15 @@ fn thumb_area(tile: &RECT, scale: f32) -> RECT {
         right: tile.right - px(TILE_PAD),
         bottom: tile.top + px(TITLE_H) + px(THUMB_H),
     }
+}
+
+/// Área do X de fechar: quadrado no canto direito da linha do título.
+fn close_rect(tile: &RECT, scale: f32) -> RECT {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    let sz = px(CLOSE_SZ);
+    let right = tile.right - px(TILE_PAD) + px(2);
+    let top = tile.top + (px(TITLE_H) - sz) / 2;
+    RECT { left: right - sz, top, right, bottom: top + sz }
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -465,6 +481,11 @@ unsafe fn paint(hwnd: HWND) {
                 -px(13), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, w!("Segoe UI"),
             );
+            // Glifo ChromeClose (o mesmo X das janelas do Windows).
+            let glyph_font = CreateFontW(
+                -px(10), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, w!("Segoe MDL2 Assets"),
+            );
             let old_font = SelectObject(mem, HGDIOBJ(font.0));
             SetBkMode(mem, TRANSPARENT);
             SetTextColor(mem, text);
@@ -492,18 +513,35 @@ unsafe fn paint(hwnd: HWND) {
                     let _ = DrawIconEx(mem, icon_x, icon_y, icon, icon_sz, icon_sz, 0, None, DI_NORMAL);
                 }
                 let mut title = title_of(tile.win);
+                let close = close_rect(&tile.rect, s.scale);
                 let mut tr = RECT {
                     left: icon_x + icon_sz + px(8),
                     top: tile.rect.top,
-                    right: tile.rect.right - px(TILE_PAD),
+                    right: close.left - px(4),
                     bottom: tile.rect.top + px(TITLE_H),
                 };
                 DrawTextW(mem, &mut title, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                // X de fechar: só no bloco sob o mouse; vermelho quando o mouse está nele.
+                if s.hot == Some(i) {
+                    let over = s.hot_close;
+                    if over {
+                        round(rgb(232, 17, 35), &close, px(CLOSE_SZ) / 2);
+                    }
+                    let old = SelectObject(mem, HGDIOBJ(glyph_font.0));
+                    SetTextColor(mem, if over { rgb(255, 255, 255) } else { text });
+                    let mut glyph: Vec<u16> = "\u{E8BB}".encode_utf16().collect();
+                    let mut cr = close;
+                    DrawTextW(mem, &mut glyph, &mut cr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                    SetTextColor(mem, text);
+                    SelectObject(mem, old);
+                }
             }
 
             SelectObject(mem, old_pen);
             SelectObject(mem, old_font);
             let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteObject(HGDIOBJ(glyph_font.0));
         });
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
@@ -514,13 +552,12 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 
+fn in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
 fn tile_at(x: i32, y: i32) -> Option<usize> {
-    with(|s| {
-        s.tiles
-            .iter()
-            .position(|t| x >= t.rect.left && x < t.rect.right && y >= t.rect.top && y < t.rect.bottom)
-    })
-    .flatten()
+    with(|s| s.tiles.iter().position(|t| in_rect(&t.rect, x, y))).flatten()
 }
 
 fn lp_xy(lp: LPARAM) -> (i32, i32) {
@@ -544,8 +581,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = lp_xy(lp);
                 let hot = tile_at(x, y);
                 let changed = with(|s| {
-                    let changed = s.hot != hot;
+                    let hot_close = hot.and_then(|i| s.tiles.get(i)).is_some_and(|t| in_rect(&close_rect(&t.rect, s.scale), x, y));
+                    let changed = s.hot != hot || s.hot_close != hot_close;
                     s.hot = hot;
+                    s.hot_close = hot_close;
                     if !s.tracking {
                         s.tracking = true;
                         let mut tme = TRACKMOUSEEVENT {
@@ -567,6 +606,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSELEAVE => {
                 let changed = with(|s| {
                     s.tracking = false;
+                    s.hot_close = false;
                     s.hot.take().is_some()
                 })
                 .unwrap_or(false);
@@ -578,7 +618,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let (x, y) = lp_xy(lp);
                 if let Some(i) = tile_at(x, y) {
-                    let win = with(|s| s.tiles.get(i).map(|t| t.win)).flatten();
+                    let hit = with(|s| s.tiles.get(i).map(|t| (t.win, in_rect(&close_rect(&t.rect, s.scale), x, y)))).flatten();
+                    if let Some((win, true)) = hit {
+                        // Fecha a janela e deixa a prévia aberta: o timer refaz a lista quando ela sumir
+                        // (ou esconde a prévia se sobrar uma só). Se o app perguntar "salvar?", ela fica.
+                        let _ = PostMessageW(Some(win), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    let win = hit.map(|(w, _)| w);
                     dismiss();
                     if let Some(win) = win {
                         crate::apps::focus_window(win);
