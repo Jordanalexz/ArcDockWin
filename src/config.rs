@@ -246,6 +246,15 @@ pub fn set_show_downloads(on: bool) {
     set_flag("show_downloads", on);
 }
 
+/// Estilo dos ícones do dock (`iconstyle.rs`): default, dark, clear ou tinted.
+pub fn icon_style() -> String {
+    get("icon_style").unwrap_or_default()
+}
+
+pub fn set_icon_style(key: &str) {
+    set("icon_style", key.to_string());
+}
+
 /// Lixeira como último item do dock.
 pub fn show_trash() -> bool {
     get("show_trash").map_or_else(stacks, |v| v != "0")

@@ -96,7 +96,7 @@ pub fn load_pinned(icon_size: i32) -> Vec<App> {
         source: START.to_string(),
         key: START.to_string(),
         pinned,
-        icon: load_icon(START, icon_size),
+        icon: dock_icon(START, icon_size),
         windows: Vec::new(),
         sep_after: false,
     };
@@ -127,7 +127,7 @@ pub fn load_pinned(icon_size: i32) -> Vec<App> {
         }
         apps.push(App {
             key: source_key(line),
-            icon: load_icon(line, icon_size),
+            icon: dock_icon(line, icon_size),
             source: line.to_string(),
             pinned: true,
             windows: Vec::new(),
@@ -550,10 +550,15 @@ unsafe fn open_icon_dialog(owner: HWND) -> Option<String> {
     }
 }
 
+/// Ícone de um item do dock, no estilo escolhido (padrão, escuro, transparente, tingido).
+pub fn dock_icon(source: &str, size: i32) -> Option<Pixmap> {
+    load_icon(source, size).map(crate::iconstyle::apply)
+}
+
 /// Recarrega os ícones de todos os apps (o arquivo de ícones trocados mudou).
 pub fn reload_icons(apps: &mut [App], size: i32) {
     for app in apps.iter_mut() {
-        app.icon = load_icon(&app.source, size);
+        app.icon = dock_icon(&app.source, size);
     }
 }
 
@@ -703,7 +708,7 @@ pub fn refresh(apps: &mut Vec<App>, icon_size: i32) -> bool {
 
     for key in order {
         if let Some((source, windows)) = groups.remove(&key) {
-            let icon = load_icon(&source, icon_size);
+            let icon = dock_icon(&source, icon_size);
             // Abertos não fixados vão para o fim (antes do Iniciar, se ele estiver na ponta).
             let at = apps.iter().position(|a| a.source == START && !a.pinned).unwrap_or(apps.len());
             apps.insert(at, App {

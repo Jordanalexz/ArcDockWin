@@ -21,6 +21,7 @@ mod hotcorners;
 mod guard;
 mod i18n;
 mod island;
+mod iconstyle;
 mod keyboard;
 mod launcher;
 mod log;
@@ -816,6 +817,15 @@ fn dib(w: i32, h: i32) -> (HGDIOBJ, *mut u8) {
     (HGDIOBJ(dib.0), bits as *mut u8)
 }
 
+/// Refaz os ícones de todos os docks (o estilo dos ícones mudou).
+pub fn reload_icons() {
+    with_docks(|d| {
+        apps::reload_icons(&mut d.apps, d.icon_size);
+        d.stacks = stacks::Stacks::new(d.icon_size);
+        d.redraw();
+    });
+}
+
 /// Aplica as opções do dock mudadas nas Configurações (ver `Dock::apply_settings`).
 pub fn apply_settings(reload: bool) {
     with_docks(|d| d.apply_settings(reload));
@@ -1195,7 +1205,7 @@ pub fn light_theme() -> bool {
 }
 
 /// Cor de destaque do Windows (no registro vem como ABGR).
-fn accent_color() -> Option<[u8; 4]> {
+pub(crate) fn accent_color() -> Option<[u8; 4]> {
     let mut value: u32 = 0;
     let mut size = size_of::<u32>() as u32;
     let ok = unsafe {
@@ -1631,10 +1641,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SETTINGCHANGE => {
                 // Tema claro/escuro ou cor de destaque mudou: refaz as cores do dock.
+                let accent = accent_color();
+                let restyle = iconstyle::accent_changed(accent);
                 with_dock(hwnd, |d| {
-                    d.theme = Theme::new(light_theme(), accent_color());
+                    d.theme = Theme::new(light_theme(), accent);
                     d.redraw();
                 });
+                // Ícones tingidos seguem a cor de destaque.
+                if restyle {
+                    reload_icons();
+                }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             // Sem tratar, o DefWindowProc destrói a janela e o dock sai: fica no log quem pediu.

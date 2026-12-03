@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, w};
 
 use crate::animcfg::{self, Effect};
+use crate::iconstyle::{self, Style as IconStyle};
 use crate::config::{self, Module, Slot, Zone as BarZone};
 use crate::hotcorners::{self, Action as HotAction, Corner};
 use crate::i18n::tr;
@@ -94,6 +95,8 @@ enum Act {
     /// Trilho do controle deslizante: x inicial e final.
     Slider(Opt, f32, f32),
     Effect(Effect),
+    /// Estilo dos ícones do dock.
+    IconStyle(IconStyle),
     Link,
     /// Procurar / instalar atualização, ou abrir a página do release se falhou.
     Update,
@@ -115,6 +118,8 @@ enum Row {
     Slider(Opt, &'static str, f32, String, bool),
     /// Gênio/Escala; habilitado.
     Effect(bool),
+    /// Padrão / Escuro / Transparente / Tingido.
+    IconStyle,
     Info(&'static str, String),
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
@@ -348,6 +353,12 @@ fn run(act: Act) {
             animcfg::set_effect(e);
             crate::minimize::config_changed();
         }
+        Act::IconStyle(st) => {
+            if st != iconstyle::style() {
+                iconstyle::set_style(st);
+                crate::reload_icons();
+            }
+        }
         Act::Link => unsafe {
             ShellExecuteW(None, w!("open"), &HSTRING::from(URL), None, None, SW_SHOWNORMAL);
         },
@@ -461,6 +472,7 @@ fn blocks(page: usize) -> Vec<Block> {
                     slider(Opt::Gap, "Espaço entre os ícones"),
                     slider(Opt::Margin, "Distância da borda da tela"),
                 ]),
+                Block::Card(vec![Row::IconStyle]),
                 Block::Card(vec![Row::ToggleSub(
                     Opt::LiquidGlass,
                     "Liquid Glass",
@@ -676,6 +688,23 @@ impl Win {
                             text(&tr(e.label()), Font::Body, r, center, ink);
                         }
                         text(&tr("Efeito"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, if *on { pal.ink } else { pal.dim });
+                    }
+                    Row::IconStyle => {
+                        let (sw, sh) = (96.0 * s, 30.0 * s);
+                        let x0 = rx - 4.0 * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, 4.0 * sw, sh], 8.0 * s, pal.control);
+                        let current = iconstyle::style();
+                        for (i, st) in IconStyle::ALL.into_iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = st == current;
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: Act::IconStyle(st) });
+                            }
+                            text(&tr(st.label()), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr("Estilo dos ícones"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
                     }
                     Row::Module(slot, up, down) => {
                         let m = slot.module;
