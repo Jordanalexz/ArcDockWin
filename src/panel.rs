@@ -211,7 +211,8 @@ pub struct Item {
 }
 
 /// O que define o fundo do painel: tamanho do bitmap, vidro, cores e sombra.
-type BgKey = (i32, i32, bool, [u8; 4], [u8; 4], u8);
+/// Tamanho, painel "liquid", tinta, borda, sombra e o acabamento Liquid Glass das Configurações.
+type BgKey = (i32, i32, bool, [u8; 4], [u8; 4], u8, bool);
 
 /// Fundo do painel: sombra, forma (vidro) e borda. `m`/`mt`: margens da sombra.
 struct Background {
@@ -1153,8 +1154,11 @@ impl Panel {
         let (w, h) = (self.w as f32, self.h as f32);
         let bytes = unsafe { std::slice::from_raw_parts_mut(bits, (bw * bh * 4) as usize) };
         let liquid = self.content.liquid();
-        let fill_color = if liquid { pal.glass } else { pal.tint };
-        let key: BgKey = (bw, bh, liquid, fill_color, pal.border, pal.shadow);
+        // Liquid Glass ligado: todo painel usa a tinta mais transparente e ganha o brilho do dock.
+        let sheen = crate::config::liquid_glass();
+        let fill_color = if liquid || sheen { pal.glass } else { pal.tint };
+        let border = if sheen { [0, 0, 0, 0] } else { pal.border };
+        let key: BgKey = (bw, bh, liquid, fill_color, border, pal.shadow, sheen);
         let cached = match &self.bg_cache {
             Some((k, px)) if *k == key && px.len() == bytes.len() => {
                 bytes.copy_from_slice(px);
@@ -1170,7 +1174,7 @@ impl Panel {
         let radius = if liquid { LIQUID_RADIUS } else { RADIUS } * s;
 
         if !cached {
-            let bg = Background { m, mt, s, radius, shadow: pal.shadow, fill: fill_color, border: pal.border };
+            let bg = Background { m, mt, s, radius, shadow: pal.shadow, fill: fill_color, border };
             // Desenha o fundo num tamanho mínimo e estica o meio (cantos iguais, bordas repetidas):
             // a sombra em tamanho cheio custa de 4 a 11 ms; esticar, uma cópia de memória.
             let (w0, h0) = ((2.0 * radius + 4.0).ceil() as i32, (2.0 * radius + 3.0 * s + 4.0).ceil() as i32);
@@ -1183,6 +1187,10 @@ impl Panel {
                 stretch(small.data(), bw0 as usize, bh0 as usize, pm.data_mut(), bw as usize, bh as usize, xs, ys);
             } else {
                 bg.draw(&mut pm, w, h);
+            }
+            // O brilho tem degradês que não podem ser esticados: vai no tamanho cheio, depois.
+            if sheen {
+                crate::render::glass_sheen(&mut pm, m, mt, m + w, mt + h, radius, crate::light_theme(), 8.0 * s);
             }
             self.bg_cache = Some((key, pm.data_mut().to_vec()));
         }

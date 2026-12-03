@@ -219,6 +219,15 @@ pub fn set_taskbar_mode(on: bool) {
     set_flag("taskbar_mode", on);
 }
 
+/// Acabamento "Liquid Glass" no vidro do dock e dos painéis; desligado por padrão.
+pub fn liquid_glass() -> bool {
+    get("liquid_glass").is_some_and(|v| v == "1")
+}
+
+pub fn set_liquid_glass(on: bool) {
+    set_flag("liquid_glass", on);
+}
+
 /// Barra superior (menus, relógio, bandeja, módulos). Padrão: ligada.
 pub fn topbar_enabled() -> bool {
     flag("topbar_enabled")

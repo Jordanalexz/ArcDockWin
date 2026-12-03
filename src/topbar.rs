@@ -741,8 +741,13 @@ impl Bar {
         let ink = if light { [0.0, 0.0, 0.0, 0.88] } else { [1.0, 1.0, 1.0, 0.95] };
         // Sobre o app: fundo sólido na cor dele. Área de trabalho: transparente
         // (alfa 1 para continuar recebendo cliques).
+        // Liquid Glass (só sobre a área de trabalho; sobre um app a barra continua emendando nele):
+        // véu translúcido no lugar do vidro "cru" e brilho desenhado em `liquid_sheen`.
+        let liquid = app.is_none() && config::liquid_glass();
         let tint = match app {
             Some([r, g, b]) => [r, g, b, 255],
+            None if liquid && light => [255, 255, 255, 46],
+            None if liquid => [22, 22, 26, 78],
             None => [0, 0, 0, 1],
         };
         let line = tint;
@@ -767,6 +772,9 @@ impl Bar {
         }
         if let Some(r) = Rect::from_xywh(0.0, h - 1.0, w, 1.0) {
             pm.fill_rect(r, &solid(line), id, None);
+        }
+        if liquid {
+            liquid_sheen(pm, w, h, light);
         }
         // Item cujo painel está aberto nesta barra fica realçado como no hover.
         let bar = self.rect;
@@ -902,6 +910,39 @@ pub(crate) fn volume_glyph((level, muted): (f32, bool)) -> u16 {
         l if l < 0.34 => 0xE993,
         l if l < 0.67 => 0xE994,
         _ => 0xE995,
+    }
+}
+
+/// Brilho "Liquid Glass" da barra (a faixa reta não tem cantos, então não usa o
+/// `render::glass_sheen` do dock): luz entrando por cima e um filete na borda de baixo que
+/// brilha em dois pontos e some nas pontas, como a luz correndo pela aresta do vidro.
+fn liquid_sheen(pm: &mut Pixmap, w: f32, h: f32, light: bool) {
+    use tiny_skia::{GradientStop, LinearGradient, Point, SpreadMode};
+    let id = Transform::identity();
+    let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
+    let (top, edge, inner) = if light { (60, 230, 90) } else { (26, 150, 40) };
+    let paint = |p0: Point, p1: Point, stops: Vec<GradientStop>| {
+        LinearGradient::new(p0, p1, stops, SpreadMode::Pad, id).map(|shader| Paint { shader, anti_alias: true, ..Default::default() })
+    };
+    if let (Some(r), Some(p)) = (
+        Rect::from_xywh(0.0, 0.0, w, h - 1.0),
+        paint(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, h * 0.7), vec![GradientStop::new(0.0, white(top)), GradientStop::new(1.0, white(0))]),
+    ) {
+        pm.fill_rect(r, &p, id, None);
+    }
+    let along = |peak: u8| {
+        vec![
+            GradientStop::new(0.0, white(0)),
+            GradientStop::new(0.22, white(peak)),
+            GradientStop::new(0.5, white(peak / 3)),
+            GradientStop::new(0.78, white(peak)),
+            GradientStop::new(1.0, white(0)),
+        ]
+    };
+    for (y, peak) in [(h - 1.0, edge), (h - 2.0, inner)] {
+        if let (Some(r), Some(p)) = (Rect::from_xywh(0.0, y, w, 1.0), paint(Point::from_xy(0.0, y), Point::from_xy(w, y), along(peak))) {
+            pm.fill_rect(r, &p, id, None);
+        }
     }
 }
 

@@ -60,6 +60,8 @@ pub struct Theme {
     /// Pontinhos do app em foco: cor de destaque do Windows.
     accent: [u8; 4],
     pub light: bool,
+    /// Liquid Glass: tinta mais clara, brilho especular na borda e reflexo por dentro.
+    liquid: bool,
 }
 
 impl Theme {
@@ -72,7 +74,15 @@ impl Theme {
             // Vidro escuro clássico (o brilho "sheen" fica zerado por padrão).
             ([40, 40, 44, alpha], [255, 255, 255, 58], [255, 255, 255, 210], [255, 255, 255, 60], [0, 0, 0, 0])
         };
-        Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light }
+        let liquid = crate::config::liquid_glass();
+        // Liquid Glass: o vidro fica mais transparente (o fundo desfocado aparece mais) e com
+        // um véu branco no lugar do cinza; quem dá o "volume" é o brilho desenhado em `glass_sheen`.
+        let tint = match (liquid, light) {
+            (false, _) => tint,
+            (true, true) => [255, 255, 255, (alpha as f32 * 0.6) as u8],
+            (true, false) => [30, 30, 34, (alpha as f32 * 0.55) as u8],
+        };
+        Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light, liquid }
     }
 }
 
@@ -176,7 +186,9 @@ pub fn draw(
             pm.fill_path(&bg, &paint, FillRule::Winding, id, None);
         }
     }
-    if let Some(border) = rounded_rect(l + 0.5, t + 0.5, r - l - 1.0, b - t - 1.0, (m.radius - 0.5).max(0.0)) {
+    if theme.liquid {
+        glass_sheen(&mut pm.as_mut(), l, t, r, b, m.radius, theme.light, m.pad);
+    } else if let Some(border) = rounded_rect(l + 0.5, t + 0.5, r - l - 1.0, b - t - 1.0, (m.radius - 0.5).max(0.0)) {
         let stroke = Stroke { width: 1.0, ..Default::default() };
         pm.stroke_path(&border, &solid(theme.border), &stroke, id, None);
     }
@@ -233,6 +245,67 @@ pub fn draw(
             if let Some(indicator) = rounded_rect(x, y, w, h, h / 2.0) {
                 pm.fill_path(&indicator, &solid(color), FillRule::Winding, id, None);
             }
+        }
+    }
+}
+
+/// Acabamento "Liquid Glass" por cima da tinta, numa forma de cantos arredondados:
+/// - luz entrando por cima (véu branco que some até o meio) e um reflexo fraco embaixo;
+/// - borda especular: clara no canto de cima à esquerda e no de baixo à direita, quase some
+///   nos outros (a luz "dobrando" na espessura do vidro);
+/// - uma segunda borda, mais para dentro e mais suave, que dá a sensação de espessura.
+/// `depth` é a espessura aparente (o dock usa o espaço interno).
+#[allow(clippy::too_many_arguments)]
+pub fn glass_sheen(pm: &mut tiny_skia::PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32, light: bool, depth: f32) {
+    let id = Transform::identity();
+    let (w, h) = (r - l, b - t);
+    if w < 4.0 || h < 4.0 {
+        return;
+    }
+    let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
+    let gradient = |p0: Point, p1: Point, stops: Vec<GradientStop>| {
+        LinearGradient::new(p0, p1, stops, SpreadMode::Pad, id)
+            .map(|shader| Paint { shader, anti_alias: true, ..Default::default() })
+    };
+    let (top, bottom, rim_hi, rim_lo, inner) = if light { (70, 22, 255, 120, 110) } else { (30, 12, 200, 70, 60) };
+
+    if let Some(body) = rounded_rect(l, t, w, h, radius) {
+        let reach = (depth * 2.2).min(h * 0.55) / h;
+        let stops = vec![
+            GradientStop::new(0.0, white(top)),
+            GradientStop::new(reach, white(0)),
+            GradientStop::new(1.0 - reach * 0.6, white(0)),
+            GradientStop::new(1.0, white(bottom)),
+        ];
+        if let Some(paint) = gradient(Point::from_xy(0.0, t), Point::from_xy(0.0, b), stops) {
+            pm.fill_path(&body, &paint, FillRule::Winding, id, None);
+        }
+    }
+
+    // Borda especular: o degradê corre na diagonal, do canto de cima à esquerda ao de baixo à direita.
+    if let Some(edge) = rounded_rect(l + 0.6, t + 0.6, w - 1.2, h - 1.2, (radius - 0.6).max(0.0)) {
+        let stops = vec![
+            GradientStop::new(0.0, white(rim_hi)),
+            GradientStop::new(0.3, white(rim_lo / 2)),
+            GradientStop::new(0.55, white(rim_lo / 4)),
+            GradientStop::new(1.0, white(rim_lo)),
+        ];
+        if let Some(paint) = gradient(Point::from_xy(l, t), Point::from_xy(r, b), stops) {
+            pm.stroke_path(&edge, &paint, &Stroke { width: 1.2, ..Default::default() }, id, None);
+        }
+    }
+
+    // Borda interna: luz que atravessa a espessura, forte em cima e fraca embaixo.
+    let inset = 2.0;
+    if let Some(edge) = rounded_rect(l + inset, t + inset, w - 2.0 * inset, h - 2.0 * inset, (radius - inset).max(0.0)) {
+        let stops = vec![
+            GradientStop::new(0.0, white(inner)),
+            GradientStop::new(0.45, white(0)),
+            GradientStop::new(0.8, white(0)),
+            GradientStop::new(1.0, white(inner / 3)),
+        ];
+        if let Some(paint) = gradient(Point::from_xy(0.0, t), Point::from_xy(0.0, b), stops) {
+            pm.stroke_path(&edge, &paint, &Stroke { width: 1.0, ..Default::default() }, id, None);
         }
     }
 }

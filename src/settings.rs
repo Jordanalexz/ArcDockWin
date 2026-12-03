@@ -68,6 +68,7 @@ enum Opt {
     Downloads,
     Trash,
     TaskbarMode,
+    LiquidGlass,
     TopbarEnabled,
     DockAllMonitors,
     Previews,
@@ -250,6 +251,10 @@ fn toggle(o: Opt) {
             crate::apply_settings(false);
         }
         Opt::TaskbarMode => crate::set_taskbar_mode(!config::taskbar_mode()),
+        Opt::LiquidGlass => {
+            config::set_liquid_glass(!config::liquid_glass());
+            crate::apply_settings(false);
+        }
         Opt::TopbarEnabled => crate::set_topbar_enabled(!config::topbar_enabled()),
         Opt::DockAllMonitors => {
             config::set_dock_all_monitors(!config::dock_all_monitors());
@@ -393,6 +398,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     slider(Opt::Gap, "Espaço entre os ícones"),
                     slider(Opt::Margin, "Distância da borda da tela"),
                 ]),
+                Block::Card(vec![Row::ToggleSub(
+                    Opt::LiquidGlass,
+                    "Liquid Glass",
+                    "Vidro mais claro, com brilho nas bordas e reflexo, como no macOS Tahoe",
+                    config::liquid_glass(),
+                )]),
                 Block::Card(vec![Row::ToggleSub(
                     Opt::TaskbarMode,
                     "Modo barra de tarefas",
