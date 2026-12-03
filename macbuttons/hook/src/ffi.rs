@@ -203,6 +203,9 @@ unsafe extern "system" {
     pub fn AcquireSRWLockExclusive(lock: *mut usize);
     pub fn ReleaseSRWLockExclusive(lock: *mut usize);
     pub fn GetLastError() -> u32;
+    pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+    pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
 }
 
 #[link(name = "user32")]
@@ -291,6 +294,8 @@ unsafe extern "system" {
     pub fn PostQuitMessage(code: i32);
     pub fn EnumWindows(f: EnumProc, lp: isize) -> i32;
     pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    pub fn PeekMessageW(msg: *mut MSG, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+    pub fn MsgWaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32, mask: u32) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -420,6 +425,7 @@ pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_THEMECHANGED: u32 = 0x031A;
 pub const WM_APP: u32 = 0x8000;
+pub const WM_QUIT: u32 = 0x0012;
 
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;
@@ -463,6 +469,14 @@ pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_MINIMIZE: i32 = 6;
 pub const SW_RESTORE: i32 = 9;
 pub const HWND_TOP: Hwnd = core::ptr::null_mut();
+pub const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+pub const PM_REMOVE: u32 = 1;
+pub const QS_ALLINPUT: u32 = 0x04FF;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
 
 pub const GA_ROOT: u32 = 2;
 pub const GW_OWNER: u32 = 4;

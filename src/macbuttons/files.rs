@@ -22,11 +22,17 @@ use super::shared::{MAGIC, MAP_NAME_W, PATH_LEN, SIZE, Shared};
 
 const LOADER64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/loader64.dll"));
 const HOOK64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/hook64.dll"));
+const LOADER32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/loader32.dll"));
+const HOOK32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/hook32.dll"));
 
 /// Caminhos das DLLs gravadas.
 pub struct Dlls {
     pub loader64: PathBuf,
     pub hook64: PathBuf,
+    /// Carregadora de 32 bits (só o hospedeiro a carrega) e DLL de 32 bits (que também é o
+    /// hospedeiro, rodando no `rundll32` de 32 bits).
+    pub loader32: PathBuf,
+    pub hook32: PathBuf,
 }
 
 pub fn dir() -> PathBuf {
@@ -52,8 +58,13 @@ fn write_copy(dir: &Path, prefix: &str, bytes: &[u8]) -> std::io::Result<PathBuf
 pub fn prepare() -> std::io::Result<Dlls> {
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
-    let dlls = Dlls { loader64: write_copy(&dir, "macbuttons-loader64", LOADER64)?, hook64: write_copy(&dir, "macbuttons-hook64", HOOK64)? };
-    let keep = [&dlls.loader64, &dlls.hook64];
+    let dlls = Dlls {
+        loader64: write_copy(&dir, "macbuttons-loader64", LOADER64)?,
+        hook64: write_copy(&dir, "macbuttons-hook64", HOOK64)?,
+        loader32: write_copy(&dir, "macbuttons-loader32", LOADER32)?,
+        hook32: write_copy(&dir, "macbuttons-hook32", HOOK32)?,
+    };
+    let keep = [&dlls.loader64, &dlls.hook64, &dlls.loader32, &dlls.hook32];
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let p = e.path();
@@ -95,9 +106,11 @@ impl SharedMap {
     }
 
     /// Publica os caminhos (vazio = desligado) e sobe a geração depois de tudo escrito.
-    pub fn publish(&self, hook64: Option<&Path>) {
+    pub fn publish(&self, dlls: Option<&Dlls>) {
         unsafe {
-            write_path(std::ptr::addr_of_mut!((*self.view).hook64), hook64);
+            write_path(std::ptr::addr_of_mut!((*self.view).hook64), dlls.map(|d| d.hook64.as_path()));
+            write_path(std::ptr::addr_of_mut!((*self.view).hook32), dlls.map(|d| d.hook32.as_path()));
+            write_path(std::ptr::addr_of_mut!((*self.view).loader32), dlls.map(|d| d.loader32.as_path()));
         }
         std::sync::atomic::fence(Ordering::SeqCst);
         let g = self.generation();

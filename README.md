@@ -162,6 +162,7 @@ Requirements: **Windows 11** and [Rust](https://rustup.rs) (MSVC toolchain).
 ```powershell
 git clone https://github.com/claudsondouglas/ArcDockWin.git
 cd ArcDockWin
+rustup target add i686-pc-windows-msvc   # 32-bit DLL for the Mac-style buttons
 cargo build --release
 .\target\release\arcdockwin.exe
 ```

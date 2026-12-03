@@ -17,8 +17,9 @@ fn main() {
 
 /// Crates das DLLs e o nome do arquivo que cada um gera.
 const DLL_CRATES: [(&str, &str); 2] = [("loader", "arcdock_mb_loader"), ("hook", "arcdock_mb_hook")];
-/// Alvos e o sufixo do arquivo copiado para `OUT_DIR/macbuttons`.
-const DLL_TARGETS: [(&str, &str); 1] = [("x86_64-pc-windows-msvc", "64")];
+/// Alvos e o sufixo do arquivo copiado para `OUT_DIR/macbuttons`. O de 32 bits atende os
+/// programas de 32 bits (precisa de `rustup target add i686-pc-windows-msvc`).
+const DLL_TARGETS: [(&str, &str); 2] = [("x86_64-pc-windows-msvc", "64"), ("i686-pc-windows-msvc", "32")];
 
 fn macbuttons() {
     println!("cargo:rerun-if-changed=macbuttons/shared.rs");

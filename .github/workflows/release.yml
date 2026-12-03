@@ -26,6 +26,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # A DLL de 32 bits dos botões estilo Mac é compilada pelo build.rs.
+      - name: Alvo de 32 bits
+        run: rustup target add i686-pc-windows-msvc
+
       - name: Compilar
         run: cargo build --release --locked
 
