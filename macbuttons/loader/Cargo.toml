@@ -1,0 +1,29 @@
+# Carregadora dos botões estilo Mac: a DLL que o Windows injeta pelo gancho WH_GETMESSAGE.
+# Fixa e mínima (sem std, sem CRT, só kernel32/user32): o mesmo binário gera sempre o mesmo
+# arquivo, e o Windows reaproveita o mesmo lugar na tabela de DLLs de gancho da sessão.
+# Compilado pelo build.rs do ArcDockWin; não faz parte do workspace dele.
+
+[package]
+name = "arcdock_mb_loader"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+[profile.dev]
+panic = "abort"
