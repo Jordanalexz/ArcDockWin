@@ -329,13 +329,17 @@ pub(crate) fn draw(w: &mut Win) {
 
     // Caminho: só texto até ser clicado; editando, vira campo com borda (vermelha se não existir).
     let ph = (fh - 6.0 * s).max(10.0 * s);
-    let field = [g.cx + 8.0 * s, g.bottom + (fh - ph) / 2.0 + 0.5 * s, (status_x - 12.0 * s - g.cx - 8.0 * s).max(0.0), ph];
-    let copy = [field[0] + field[2] - ph, field[1], ph, ph];
-    let (tx, tw) = (field[0] + 6.0 * s, (copy[0] - field[0] - 8.0 * s).max(0.0));
+    let fy = g.bottom + (fh - ph) / 2.0 + 0.5 * s;
+    let fx = g.cx + 8.0 * s;
+    let room = (status_x - 12.0 * s - fx).max(0.0);
+    let tx = fx + 6.0 * s;
     let tbox = |x: f32, width: f32| [x, g.bottom, width, fh];
-    let clip = Some([tx, g.bottom, tx + tw, g.h]);
-    match &w.path_edit {
+    // Parado, o campo abraça o texto e o botão de copiar fica logo depois; editando, ocupa tudo.
+    let (field, copy) = match &w.path_edit {
         Some(text) => {
+            let field = [fx, fy, room, ph];
+            let copy = [fx + room - ph, fy, ph, ph];
+            let tw = (copy[0] - tx - 2.0 * s).max(0.0);
             fill(&mut pm, field, 5.0 * s, pal.control);
             let border = if w.path_bad { [220, 60, 60, 255] } else { pal.accent };
             stroke(&mut pm, [field[0] + 0.5, field[1] + 0.5, field[2] - 1.0, field[3] - 1.0], 5.0 * s, border, 1.5 * s);
@@ -344,23 +348,27 @@ pub(crate) fn draw(w: &mut Win) {
             let x = if width > tw { tx + tw - width } else { tx };
             if w.path_all && !text.is_empty() {
                 let (a, b) = (x.max(tx), (x + width).min(tx + tw));
-                fill(&mut pm, [a, field[1] + 3.0 * s, b - a, ph - 6.0 * s], 2.0 * s, [pal.accent[0], pal.accent[1], pal.accent[2], 90]);
+                fill(&mut pm, [a, fy + 3.0 * s, b - a, ph - 6.0 * s], 2.0 * s, [pal.accent[0], pal.accent[1], pal.accent[2], 90]);
             } else {
                 let cx = (x + width).min(tx + tw);
-                fill(&mut pm, [cx + 1.0 * s, field[1] + 3.0 * s, 1.0 * s.max(1.0), ph - 6.0 * s], 0.0, [pal.accent[0], pal.accent[1], pal.accent[2], 255]);
+                fill(&mut pm, [cx + 1.0 * s, fy + 3.0 * s, 1.0 * s.max(1.0), ph - 6.0 * s], 0.0, [pal.accent[0], pal.accent[1], pal.accent[2], 255]);
             }
-            texts.push(op(text, Font::Small, tbox(x, width + 4.0 * s), LEAD, pal.ink, clip));
+            texts.push(op(text, Font::Small, tbox(x, width + 4.0 * s), LEAD, pal.ink, Some([tx, g.bottom, tx + tw, g.h])));
+            (field, copy)
         }
         None => {
+            let path = w.folder.to_string_lossy();
+            let shown = fit_path(w, &path, (room - ph - 16.0 * s).max(0.0));
+            let width = w.text.measure(&wide(&shown), Font::Small, 10_000.0, false).0;
+            let field = [fx, fy, (width + 12.0 * s).min(room - ph - 2.0 * s).max(0.0), ph];
             if w.hot == Some(Hit::Path) {
                 fill(&mut pm, field, 5.0 * s, pal.hover);
             }
-            let path = w.folder.to_string_lossy();
-            let shown = fit_path(w, &path, tw);
-            texts.push(op(&shown, Font::Small, tbox(tx, tw), LEAD, pal.dim, None));
+            texts.push(op(&shown, Font::Small, tbox(tx, width + 4.0 * s), LEAD, pal.dim, None));
+            (field, [fx + field[2] + 2.0 * s, fy, ph, ph])
         }
-    }
-    zones.push(([field[0], g.bottom, copy[0] - field[0], fh], Hit::Path));
+    };
+    zones.push(([field[0], g.bottom, field[2], fh], Hit::Path));
     // Copiar o caminho com um clique.
     if w.hot == Some(Hit::PathCopy) || w.pressed == Some(Hit::PathCopy) {
         fill(&mut pm, copy, 5.0 * s, if w.pressed == Some(Hit::PathCopy) { c.segment } else { pal.hover });
