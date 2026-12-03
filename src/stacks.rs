@@ -83,6 +83,7 @@ fn themed(name: &str, fallback: &str, size: i32) -> Option<Pixmap> {
         .then(|| load_icon(&ico.to_string_lossy(), size))
         .flatten()
         .or_else(|| load_icon(fallback, size))
+        .map(crate::iconstyle::apply)
 }
 
 /// Pede ao shell um aviso (`msg` em `hwnd`) a cada mudança na Lixeira.
