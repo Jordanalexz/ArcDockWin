@@ -310,7 +310,7 @@ pub(crate) fn draw(w: &mut Win) {
     }
 
     // Rodapé: caminho da pasta à esquerda (clique para digitar outro), itens e espaço livre à direita.
-    fill(&mut pm, [g.cx, g.bottom, g.cw, g.h - g.bottom], 0.0, c.pane);
+    fill(&mut pm, [g.cx, g.bottom, g.cw, g.foot - g.bottom], 0.0, c.pane);
     line(&mut pm, g.cx, g.bottom, g.cw, pal.line);
     let count = if n == 1 { format!("1 {}", tr("item")) } else { format!("{n} {}", tr("itens")) };
     let picked = w.sel.len();
@@ -322,7 +322,7 @@ pub(crate) fn draw(w: &mut Win) {
     if let Some(free) = w.free {
         status.push_str(&format!(", {} {}", items::format_size(free), tr("disponíveis")));
     }
-    let fh = g.h - g.bottom;
+    let fh = g.foot - g.bottom;
     let status_w = (w.text.measure(&wide(&status), Font::Small, 10_000.0, false).0 + 2.0 * s).min(g.cw * 0.4);
     let status_x = g.w - 14.0 * s - status_w;
     texts.push(op(&status, Font::Small, [status_x, g.bottom, status_w, fh], TRAIL, pal.dim, None));
@@ -353,7 +353,7 @@ pub(crate) fn draw(w: &mut Win) {
                 let cx = (x + width).min(tx + tw);
                 fill(&mut pm, [cx + 1.0 * s, fy + 3.0 * s, 1.0 * s.max(1.0), ph - 6.0 * s], 0.0, [pal.accent[0], pal.accent[1], pal.accent[2], 255]);
             }
-            texts.push(op(text, Font::Small, tbox(x, width + 4.0 * s), LEAD, pal.ink, Some([tx, g.bottom, tx + tw, g.h])));
+            texts.push(op(text, Font::Small, tbox(x, width + 4.0 * s), LEAD, pal.ink, Some([tx, g.bottom, tx + tw, g.foot])));
             (field, copy)
         }
         None => {
@@ -459,6 +459,37 @@ pub(crate) fn draw(w: &mut Win) {
         place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, p.icon.as_ref(), Hit::Place(i), p.eject.then_some(Hit::Eject(i)), p.path == w.folder);
     }
     place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, None, Hit::Trash, None, false);
+
+    // ---- Modo escolher: faixa de baixo com o nome do arquivo (Salvar), Cancelar e OK ----
+    if let Some(p) = &w.pick {
+        let (field, cancel, ok) = super::pick_rects(&g);
+        fill(&mut pm, [0.0, g.foot, g.w, g.h - g.foot], 0.0, c.pane);
+        line(&mut pm, 0.0, g.foot, g.w, pal.line);
+        let r = 6.0 * s;
+        let border = |pm: &mut PixmapMut, b: [f32; 4]| stroke(pm, [b[0] + 0.5, b[1] + 0.5, b[2] - 1.0, b[3] - 1.0], r, pal.line, 1.0 * s);
+        if p.save {
+            texts.push(op(&tr("Salvar como:"), Font::Body, [16.0 * s, field[1], g.cx - 24.0 * s, field[3]], LEAD, pal.ink, None));
+            fill(&mut pm, field, r, pal.control);
+            border(&mut pm, field);
+        } else {
+            // Abrir: o arquivo selecionado (ou o título do diálogo).
+            let one = w.cursor.as_ref().filter(|c| w.sel.contains(*c)).cloned();
+            let label = one.unwrap_or_else(|| p.title.clone());
+            texts.push(op(&label, Font::Body, [16.0 * s, ok[1], cancel[0] - 32.0 * s, ok[3]], LEAD, pal.dim, None));
+        }
+        let back = |hit: Hit| if w.pressed == Some(hit) { c.segment } else if w.hot == Some(hit) { pal.hover } else { pal.control };
+        fill(&mut pm, cancel, r, back(Hit::PickCancel));
+        border(&mut pm, cancel);
+        texts.push(op(&tr("Cancelar"), Font::Body, cancel, CENTER, pal.ink, None));
+        let ready = p.save || !w.sel.is_empty();
+        fill(&mut pm, ok, r, if ready { pal.accent } else { pal.control });
+        if !ready {
+            border(&mut pm, ok);
+        }
+        texts.push(op(&tr(if p.save { "Salvar" } else { "Abrir" }), Font::Body, ok, CENTER, if ready { WHITE } else { pal.dim }, None));
+        zones.push((cancel, Hit::PickCancel));
+        zones.push((ok, Hit::PickOk));
+    }
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;

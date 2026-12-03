@@ -8,6 +8,7 @@
 //! três botões coloridos à esquerda, e o fundo é o Mica. A lista de arquivos, os menus de
 //! contexto, copiar/colar e a Lixeira são os do próprio Windows (Shell).
 
+pub mod dialogs;
 mod items;
 mod shell;
 mod view;
@@ -60,20 +61,28 @@ const CLASS: PCWSTR = w!("ArcDockWinFinder");
 const HOST_CLASS: PCWSTR = w!("ArcDockWinFinderHost");
 /// Marca do WM_COPYDATA com a pasta a abrir ("FIND").
 const COPY_TAG: usize = 0x4649_4E44;
+/// Pedido de escolher arquivo por um diálogo de outro app ("FINP"; dialogs.rs).
+const COPY_PICK: usize = 0x4649_4E50;
 
 const WM_LISTED: u32 = WM_APP + 1;
 const WM_ICON: u32 = WM_APP + 2;
 const WM_CHANGED: u32 = WM_APP + 3;
 const WM_RENAME_END: u32 = WM_APP + 4;
+/// Enter ou Esc na caixa do nome do arquivo (modo escolher).
+const WM_PICK_OK: u32 = WM_APP + 5;
+const WM_PICK_CANCEL: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ICONS: usize = 1;
 const TIMER_CHANGED: usize = 2;
 const EDIT_ID: usize = 100;
+const PICK_EDIT_ID: usize = 101;
 
 /// Medidas em px a 96 dpi.
 pub(crate) const SIDE: f32 = 200.0;
 pub(crate) const BAR: f32 = 52.0;
 pub(crate) const STATUS: f32 = 26.0;
+/// Faixa de baixo no modo escolher (nome do arquivo, Cancelar, Abrir/Salvar).
+pub(crate) const PICK: f32 = 52.0;
 pub(crate) const HEADER: f32 = 26.0;
 pub(crate) const ROW: f32 = 24.0;
 pub(crate) const CELL_W: f32 = 104.0;
@@ -112,6 +121,26 @@ pub(crate) enum Hit {
     /// Caminho no rodapé (clique para digitar) e o botão de copiar ao lado.
     Path,
     PathCopy,
+    /// Modo escolher: Cancelar e Abrir/Salvar.
+    PickCancel,
+    PickOk,
+}
+
+/// Janela escolhendo um arquivo por um diálogo Abrir/Salvar de outro app (dialogs.rs).
+pub(crate) struct Pick {
+    dialog: HWND,
+    pub(crate) save: bool,
+    pub(crate) title: String,
+    /// Caixa do nome do arquivo (Salvar).
+    edit: Option<HWND>,
+}
+
+/// Pedido que chega do dock.
+struct PickReq {
+    dialog: isize,
+    save: bool,
+    name: String,
+    title: String,
 }
 
 /// Seleção por retângulo (coordenadas do conteúdo, já com a rolagem).
@@ -176,9 +205,13 @@ pub(crate) struct Win {
     free: Option<u64>,
     /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido).
     then_select: Option<(String, bool)>,
+    /// Modo escolher (diálogo Abrir/Salvar de outro app).
+    pub(crate) pick: Option<Pick>,
 }
 
 thread_local! {
+    /// Última pasta onde algo foi escolhido: o próximo diálogo começa nela.
+    static LAST_PICK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static WINS: RefCell<HashMap<isize, Rc<RefCell<Win>>>> = RefCell::new(HashMap::new());
     static ICONS: RefCell<HashMap<IconKey, Option<Pixmap>>> = RefCell::new(HashMap::new());
     static PENDING: RefCell<shell::Pending> = RefCell::new(HashSet::new());
@@ -208,7 +241,11 @@ pub fn run_if_requested() -> bool {
     if args.next().as_deref() != Some("--finder") {
         return false;
     }
-    let folder = args.next().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(items::home);
+    let first = args.next();
+    // `--finder --pick <pedido>`: escolher arquivo por um diálogo (primeiro Finder do dia).
+    let pick = if first.as_deref() == Some("--pick") { args.next() } else { None };
+    let folder = if pick.is_some() { None } else { first.map(PathBuf::from) };
+    let folder = folder.filter(|p| p.is_dir()).unwrap_or_else(items::home);
     crate::i18n::initialize();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -216,8 +253,14 @@ pub fn run_if_requested() -> bool {
         let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID));
         // Já tem um Finder aberto: entrega a pasta a ele (uma janela nova lá) e sai.
         let _mutex = CreateMutexW(None, true, w!("ArcDockWin.Finder"));
-        if GetLastError() == ERROR_ALREADY_EXISTS && forward(&folder) {
-            return true;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let sent = match &pick {
+                Some(p) => send(COPY_PICK, &p.encode_utf16().collect::<Vec<u16>>()),
+                None => forward(&folder),
+            };
+            if sent {
+                return true;
+            }
         }
         let Ok(module) = GetModuleHandleW(None) else { return true };
         let hinst: HINSTANCE = module.into();
@@ -234,7 +277,11 @@ pub fn run_if_requested() -> bool {
         let host = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: hinst, lpszClassName: HOST_CLASS, ..Default::default() };
         RegisterClassW(&host);
         let _ = CreateWindowExW(WINDOW_EX_STYLE(0), HOST_CLASS, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst), None);
-        if open_window(&folder, None).is_none() {
+        let opened = match pick.as_deref().and_then(parse_pick) {
+            Some(req) => open_picker(req),
+            None => open_window(&folder, None),
+        };
+        if opened.is_none() {
             return true;
         }
         let mut msg = MSG::default();
@@ -266,6 +313,32 @@ pub fn icon_source() -> String {
 
 /// Manda a pasta ao Finder que já está aberto. false se ele não respondeu.
 fn forward(folder: &Path) -> bool {
+    send(COPY_TAG, &folder.as_os_str().encode_wide_vec())
+}
+
+/// Pede ao Finder (dos diálogos de outro app, chamado pelo dock) uma janela para escolher um
+/// arquivo por `dialog`. false se não deu (o diálogo do Windows volta a aparecer).
+pub fn pick(dialog: HWND, save: bool, name: &str, title: &str) -> bool {
+    let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
+    let payload = format!("{}\t{}\t{}\t{}", dialog.0 as isize, save as u8, clean(name), clean(title));
+    if send(COPY_PICK, &payload.encode_utf16().collect::<Vec<u16>>()) {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe).arg("--finder").arg("--pick").arg(&payload).spawn().is_ok()
+}
+
+fn parse_pick(payload: &str) -> Option<PickReq> {
+    let mut it = payload.splitn(4, '\t');
+    let dialog = it.next()?.parse().ok()?;
+    let save = it.next()? == "1";
+    let name = it.next().unwrap_or_default().to_string();
+    let title = it.next().unwrap_or_default().to_string();
+    Some(PickReq { dialog, save, name, title })
+}
+
+/// Manda um pedido (`tag`) ao Finder que já está aberto. false se ele não respondeu.
+fn send(tag: usize, wide: &[u16]) -> bool {
     unsafe {
         let Ok(host) = FindWindowExW(Some(HWND_MESSAGE), None, HOST_CLASS, None) else { return false };
         if host.is_invalid() {
@@ -275,8 +348,7 @@ fn forward(folder: &Path) -> bool {
         GetWindowThreadProcessId(host, Some(&mut pid));
         // Deixa o outro processo trazer a janela nova para a frente.
         let _ = AllowSetForegroundWindow(pid);
-        let wide: Vec<u16> = folder.as_os_str().encode_wide_vec();
-        let data = COPYDATASTRUCT { dwData: COPY_TAG, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut c_void };
+        let data = COPYDATASTRUCT { dwData: tag, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut c_void };
         let mut result = 0usize;
         SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut result))
             .0
@@ -305,6 +377,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let folder = PathBuf::from(String::from_utf16_lossy(wide));
                 let folder = if folder.is_dir() { folder } else { items::home() };
                 return LRESULT(open_window(&folder, None).is_some() as isize);
+            }
+            if data.dwData == COPY_PICK && !data.lpData.is_null() {
+                let wide = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                let req = parse_pick(&String::from_utf16_lossy(wide));
+                return LRESULT(req.and_then(open_picker).is_some() as isize);
             }
             return LRESULT(0);
         }
@@ -404,6 +481,7 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             typed: (String::new(), None),
             free: None,
             then_select: None,
+            pick: None,
         };
         let rc = Rc::new(RefCell::new(win));
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
@@ -461,6 +539,21 @@ pub(crate) struct Geo {
     pub bottom: f32,
     /// Onde começa a primeira linha (abaixo do cabeçalho na lista).
     pub first: f32,
+    /// Fim do rodapé: começo da faixa do modo escolher (sem ela, a altura toda).
+    pub foot: f32,
+}
+
+/// Faixa do modo escolher: caixa do nome, Cancelar e OK.
+pub(crate) fn pick_rects(g: &Geo) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let s = g.s;
+    let bh = 28.0 * s;
+    let by = g.foot + (g.h - g.foot - bh) / 2.0;
+    let bw = 100.0 * s;
+    let ok = [g.w - 16.0 * s - bw, by, bw, bh];
+    let cancel = [ok[0] - 10.0 * s - bw, by, bw, bh];
+    let fx = g.cx + 8.0 * s;
+    let field = [fx, by, (cancel[0] - 24.0 * s - fx).min(420.0 * s).max(60.0 * s), bh];
+    (field, cancel, ok)
 }
 
 /// O que fazer depois de soltar a janela (chamadas que abrem menus ou diálogos do Windows).
@@ -487,9 +580,10 @@ impl Win {
         let (w, h) = (rc.right as f32, rc.bottom as f32);
         let cx = (SIDE * s).round();
         let top = (BAR * s).round();
-        let bottom = h - (STATUS * s).round();
+        let foot = h - if self.pick.is_some() { (PICK * s).round() } else { 0.0 };
+        let bottom = foot - (STATUS * s).round();
         let first = if self.mode == Mode::List { top + (HEADER * s).round() } else { top };
-        Geo { s, w, h, cx, cw: (w - cx).max(1.0), top, bottom, first }
+        Geo { s, w, h, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
     }
 
     pub(crate) fn columns(&self, g: &Geo) -> usize {
@@ -719,6 +813,9 @@ impl Win {
             }
             self.navigate(path, true);
             None
+        } else if self.pick.is_some() {
+            self.pick_file(&path);
+            None
         } else {
             Some(Cmd::Open(path))
         }
@@ -819,24 +916,7 @@ impl Win {
             ) else {
                 return;
             };
-            let font = *self.edit_font.get_or_insert_with(|| {
-                CreateFontW(
-                    -(13.0 * s).round() as i32,
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH.0 as u32,
-                    w!("Segoe UI"),
-                )
-            });
+            let font = self.font();
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             // Seleciona o nome sem a extensão, como o Finder.
             let entry = &self.items[self.view[pos]];
@@ -846,6 +926,29 @@ impl Win {
             let _ = SetFocus(Some(edit));
             self.rename = Some((edit, file.clone()));
         }
+    }
+
+    /// Fonte das caixas de texto (renomear, nome do arquivo ao salvar).
+    fn font(&mut self) -> HFONT {
+        let s = self.scale;
+        *self.edit_font.get_or_insert_with(|| unsafe {
+            CreateFontW(
+                -(13.0 * s).round() as i32,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Segoe UI"),
+            )
+        })
     }
 
     fn cancel_rename(&mut self) {
@@ -873,6 +976,7 @@ impl Win {
 
     pub(crate) fn redraw(&mut self) {
         view::draw(self);
+        self.place_pick_edit();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -1091,6 +1195,8 @@ impl Win {
                 }
             }
             Hit::Trash => return Some(Cmd::Trash),
+            Hit::PickOk => self.pick_ok(),
+            Hit::PickCancel => self.finish(None),
             Hit::Header(col) => {
                 if self.sort.0 == col {
                     self.sort.1 = !self.sort.1;
@@ -1139,6 +1245,24 @@ impl Win {
         }
         let names = self.selected();
         let cmd = match vk {
+            // Modo escolher: Esc cancela; Enter entra na pasta selecionada ou escolhe.
+            v if v == VK_ESCAPE.0 && self.pick.is_some() => {
+                self.finish(None);
+                None
+            }
+            v if v == VK_RETURN.0 && self.pick.is_some() => {
+                let dir = match &names[..] {
+                    [one] => self.pos_of(one).filter(|&p| self.entry(p).dir),
+                    _ => None,
+                };
+                match dir {
+                    Some(p) => self.open_pos(p),
+                    None => {
+                        self.pick_ok();
+                        None
+                    }
+                }
+            }
             v if ctrl && v == b'A' as u16 => {
                 self.sel = self.view.iter().map(|&i| self.items[i].file.clone()).collect();
                 None
@@ -1223,6 +1347,137 @@ impl Win {
         };
         self.redraw();
         cmd
+    }
+
+    // ---- Modo escolher (diálogo Abrir/Salvar de outro app) ---------------------------------
+
+    /// Caixa do nome do arquivo (Salvar), com o nome sugerido pelo app (sem a extensão
+    /// selecionada, como no Finder).
+    fn create_pick_edit(&mut self, name: &str) {
+        let font = self.font();
+        unsafe {
+            let Ok(edit) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                &HSTRING::from(name),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                10,
+                10,
+                Some(self.hwnd),
+                Some(HMENU(PICK_EDIT_ID as *mut c_void)),
+                None,
+                None,
+            ) else {
+                return;
+            };
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let stem = Path::new(name).file_stem().map_or(0, |s| s.to_string_lossy().encode_utf16().count());
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+            let _ = SetWindowSubclass(edit, Some(pick_edit_proc), 1, self.hwnd.0 as usize);
+            let _ = SetFocus(Some(edit));
+            if let Some(p) = &mut self.pick {
+                p.edit = Some(edit);
+            }
+        }
+    }
+
+    /// Põe a caixa do nome dentro do campo desenhado na faixa de baixo.
+    fn place_pick_edit(&self) {
+        let Some(edit) = self.pick.as_ref().and_then(|p| p.edit) else { return };
+        let g = self.geo();
+        let (field, _, _) = pick_rects(&g);
+        let s = g.s;
+        let h = (19.0 * s).round();
+        let (x, y) = (field[0] + 8.0 * s, field[1] + (field[3] - h) / 2.0);
+        unsafe {
+            let _ = SetWindowPos(edit, None, x as i32, y as i32, (field[2] - 16.0 * s) as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    fn pick_name(&self) -> String {
+        let Some(edit) = self.pick.as_ref().and_then(|p| p.edit) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let n = unsafe { GetWindowTextW(edit, &mut buf) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n]).trim().to_string()
+    }
+
+    /// Abrir/Salvar: Salvar usa o nome da caixa (na pasta aberta); Abrir, o arquivo selecionado
+    /// (uma pasta selecionada sozinha é aberta).
+    fn pick_ok(&mut self) {
+        let Some(save) = self.pick.as_ref().map(|p| p.save) else { return };
+        if save {
+            let name = self.pick_name();
+            if name.is_empty() {
+                return;
+            }
+            let typed = Path::new(&name);
+            let path = if typed.is_absolute() { typed.to_path_buf() } else { self.folder.join(typed) };
+            self.finish(Some(path));
+            return;
+        }
+        // O item do cursor, se selecionado; senão o primeiro selecionado na ordem da vista.
+        let pos = self
+            .cursor
+            .as_deref()
+            .filter(|c| self.sel.contains(*c))
+            .and_then(|c| self.pos_of(c))
+            .or_else(|| (0..self.view.len()).find(|&p| self.sel.contains(&self.entry(p).file)));
+        let Some(pos) = pos else { return };
+        let e = self.entry(pos).clone();
+        let path = e.path(&self.folder);
+        if e.dir {
+            self.navigate(path, true);
+        } else {
+            self.finish(Some(path));
+        }
+    }
+
+    /// Duplo clique (ou Enter) num arquivo: Abrir escolhe; Salvar põe o nome na caixa.
+    fn pick_file(&mut self, path: &Path) {
+        let Some(p) = &self.pick else { return };
+        match (p.save, p.edit) {
+            (true, Some(edit)) => unsafe {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let _ = SetWindowTextW(edit, &HSTRING::from(name.as_str()));
+                let stem = path.file_stem().map_or(0, |s| s.to_string_lossy().encode_utf16().count());
+                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+                let _ = SetFocus(Some(edit));
+            },
+            (true, None) => {}
+            (false, _) => self.finish(Some(path.to_path_buf())),
+        }
+    }
+
+    /// Termina o modo escolher: com um caminho, ele vai para a caixa do nome do diálogo e o
+    /// diálogo conclui (o app valida, põe a extensão, confirma substituir); sem, o diálogo é
+    /// cancelado. A janela fecha.
+    fn finish(&mut self, path: Option<PathBuf>) {
+        let Some(p) = self.pick.take() else { return };
+        LAST_PICK.with_borrow_mut(|l| *l = Some(self.folder.clone()));
+        unsafe {
+            if let Some(edit) = p.edit {
+                let _ = DestroyWindow(edit);
+            }
+            match path {
+                Some(path) => match dialogs::name_edit(p.dialog) {
+                    Some(edit) => {
+                        let wide: Vec<u16> = path.as_os_str().encode_wide_vec().into_iter().chain([0]).collect();
+                        let _ = SendMessageTimeoutW(edit, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, None);
+                        // IDOK: o diálogo lê a caixa do nome como se o usuário tivesse clicado.
+                        let _ = PostMessageW(Some(p.dialog), WM_COMMAND, WPARAM(1), LPARAM(0));
+                    }
+                    // Sem a caixa do nome: o diálogo do Windows volta para terminar lá.
+                    None => dialogs::make_visible(p.dialog),
+                },
+                None => {
+                    let _ = PostMessageW(Some(p.dialog), WM_COMMAND, WPARAM(2), LPARAM(0));
+                }
+            }
+            let _ = RemovePropW(self.hwnd, dialogs::PROP);
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Os favoritos do usuário mudaram: refaz essa parte da seção Favoritos.
@@ -1551,6 +1806,73 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+unsafe extern "system" fn pick_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, parent: usize) -> LRESULT {
+    unsafe {
+        let parent = HWND(parent as *mut c_void);
+        match msg {
+            WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
+            WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+                let _ = PostMessageW(Some(parent), WM_PICK_OK, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                let _ = PostMessageW(Some(parent), WM_PICK_CANCEL, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            WM_CHAR if wp.0 == 13 || wp.0 == 27 => return LRESULT(0),
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+/// Abre uma janela do Finder em modo escolher para o diálogo do pedido.
+fn open_picker(req: PickReq) -> Option<HWND> {
+    let dialog = HWND(req.dialog as *mut c_void);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return None;
+    }
+    let folder = LAST_PICK.with_borrow(|l| l.clone()).filter(|p| p.is_dir()).unwrap_or_else(items::home);
+    let hwnd = open_window(&folder, None)?;
+    let title = if req.title.trim().is_empty() { tr(if req.save { "Salvar" } else { "Abrir" }) } else { req.title.clone() };
+    unsafe {
+        let _ = SetPropW(hwnd, dialogs::PROP, Some(windows::Win32::Foundation::HANDLE(dialog.0)));
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(title.as_str()));
+    }
+    with_win(hwnd, |w| {
+        w.pick = Some(Pick { dialog, save: req.save, title, edit: None });
+        if req.save {
+            w.create_pick_edit(&req.name);
+        }
+        w.clamp_scroll();
+        w.redraw();
+    });
+    bring_front(hwnd);
+    Some(hwnd)
+}
+
+/// Traz a janela para a frente mesmo com outro app em foco (o do diálogo).
+fn bring_front(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let me = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(fg, None);
+        let attached = other != 0 && other != me && AttachThreadInput(me, other, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, other, false);
+        }
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
+    }
+}
+
 /// Espessura da borda de redimensionar (lados e topo).
 fn frame(hwnd: HWND) -> i32 {
     unsafe {
@@ -1648,11 +1970,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_ACTIVATE => {
-                with_win(hwnd, |w| {
+                let edit = with_win(hwnd, |w| {
                     w.active = (wp.0 & 0xffff) != 0;
                     w.redraw();
-                });
-                DefWindowProcW(hwnd, msg, wp, lp)
+                    w.pick.as_ref().and_then(|p| p.edit).filter(|_| w.active)
+                })
+                .flatten();
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                // Modo escolher (Salvar): o foco volta para a caixa do nome.
+                if let Some(edit) = edit {
+                    let _ = SetFocus(Some(edit));
+                }
+                r
             }
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lp);
@@ -1681,6 +2010,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = lparam_xy(lp);
+                // Clique na janela (fora da caixa do nome): as teclas voltam para a lista.
+                let _ = SetFocus(Some(hwnd));
                 if let Some(c) = with_win(hwnd, |w| w.mouse_down(x, y)).flatten() {
                     run(hwnd, c);
                 }
@@ -1840,6 +2171,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(1)
             }
+            WM_PICK_OK => {
+                with_win(hwnd, |w| w.pick_ok());
+                LRESULT(0)
+            }
+            WM_PICK_CANCEL => {
+                with_win(hwnd, |w| w.finish(None));
+                LRESULT(0)
+            }
+            // Fechar a janela no modo escolher é cancelar o diálogo.
+            WM_CLOSE => {
+                with_win(hwnd, |w| w.finish(None));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_RENAME_END => {
                 if let Some((old, new)) = with_win(hwnd, |w| w.end_rename(wp.0 == 1)).flatten() {
                     run(hwnd, Cmd::Rename(old, new));
@@ -1866,6 +2210,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DESTROY => {
                 shell::cancel_icons(hwnd);
+                let _ = RemovePropW(hwnd, dialogs::PROP);
                 let rc = WINS.with(|w| w.borrow_mut().remove(&(hwnd.0 as isize)));
                 if let Some(rc) = rc
                     && let Ok(mut w) = rc.try_borrow_mut()

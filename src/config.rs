@@ -150,6 +150,16 @@ pub fn set_pins_imported() {
     set_flag("pins_imported", true);
 }
 
+/// Diálogos Abrir/Salvar dos apps no Finder (finder/dialogs.rs). Desligado por padrão: mexe
+/// nos diálogos de todos os apps.
+pub fn finder_dialogs() -> bool {
+    get("finder_dialogs").is_some_and(|v| v == "1")
+}
+
+pub fn set_finder_dialogs(on: bool) {
+    set_flag("finder_dialogs", on);
+}
+
 /// O Finder já foi posto no dock uma vez (se o usuário tirar, não volta).
 pub fn finder_pinned() -> bool {
     get("finder_pinned").is_some_and(|v| v == "1")
