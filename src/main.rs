@@ -1765,6 +1765,7 @@ fn main() -> windows::core::Result<()> {
         wallpaper::prewarm();
         minimize::init();
         winkey::config_changed();
+        finder::explorer::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
