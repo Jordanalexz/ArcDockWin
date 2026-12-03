@@ -89,6 +89,7 @@ enum Opt {
     OwnWinD,
     FinderDialogs,
     MacAltTab,
+    MacAlerts,
     AutoUpdate,
     Terminal,
 }
@@ -364,6 +365,10 @@ fn toggle(o: Opt) {
             config::set_mac_alt_tab(!config::mac_alt_tab());
             crate::switcher::config_changed();
         }
+        Opt::MacAlerts => {
+            config::set_mac_alerts(!config::mac_alerts());
+            crate::alerts::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -637,6 +642,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Alt+Tab no estilo Mac",
                     "Um ícone por app; com o Alt segurado, Q fecha e H minimiza",
                     config::mac_alt_tab(),
+                ),
+                Row::ToggleSub(
+                    Opt::MacAlerts,
+                    "Alertas no estilo Mac",
+                    "Segure Shift para ver a caixa original",
+                    config::mac_alerts(),
                 ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),

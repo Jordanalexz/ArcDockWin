@@ -872,7 +872,7 @@ pub(crate) fn window_app_name(pid: u32) -> String {
     if path.is_empty() { String::new() } else { display_name(&path) }
 }
 
-fn process_path(pid: u32) -> String {
+pub(crate) fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();

@@ -668,6 +668,15 @@ pub fn move_module(m: Module, dir: i32) {
     }
 }
 
+/// Caixas de mensagem dos apps viram alerta no estilo do macOS (alerts.rs). Padrão: desligado.
+pub fn mac_alerts() -> bool {
+    get("mac_alerts").is_some_and(|v| v == "1")
+}
+
+pub fn set_mac_alerts(on: bool) {
+    set_flag("mac_alerts", on);
+}
+
 /// Iniciar com o Windows.
 pub fn autostart() -> bool {
     flag("autostart")

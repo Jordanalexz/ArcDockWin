@@ -341,3 +341,5 @@ Perfil padrão do Windows Terminal com o visual do Terminal do Mac	Default Windo
 Precisa do Windows Terminal instalado	Requires Windows Terminal
 Alt+Tab no estilo Mac	Mac-style Alt+Tab
 Um ícone por app; com o Alt segurado, Q fecha e H minimiza	One icon per app; while holding Alt, Q quits and H minimizes
+Alertas no estilo Mac	Mac-style alerts
+Segure Shift para ver a caixa original	Hold Shift to see the original box

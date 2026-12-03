@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod animcfg;
 mod appmenu;
 mod apps;
@@ -2145,6 +2146,7 @@ fn main() -> windows::core::Result<()> {
             std::thread::spawn(terminal::apply);
         }
         switcher::config_changed();
+        alerts::init();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
@@ -2236,6 +2238,7 @@ unsafe fn teardown() {
     deskclick::stop();
     finder::explorer::shutdown();
     finder::dialogs::shutdown();
+    alerts::shutdown();
     wallpaper::shutdown();
     panel::close();
     let docks = DOCKS.with(|d| d.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());

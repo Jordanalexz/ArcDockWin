@@ -556,7 +556,7 @@ fn apply(e: &mut Entry, nid: &NotifyIconData32, px: u32) {
 }
 
 /// Desenha o ícone numa DIB 32 bpp de px×px e devolve um Pixmap pré-multiplicado.
-fn render_icon(hicon: HICON, px: u32) -> Option<Pixmap> {
+pub(crate) fn render_icon(hicon: HICON, px: u32) -> Option<Pixmap> {
     let size = px as i32;
     let n = (px * px) as usize;
     unsafe {
