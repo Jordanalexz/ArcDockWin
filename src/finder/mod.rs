@@ -107,6 +107,8 @@ pub(crate) enum Hit {
     Search,
     SearchClear,
     Place(usize),
+    /// Botão de ejetar da unidade `places[i]`.
+    Eject(usize),
     Trash,
     Header(Col),
     Thumb,
@@ -1109,6 +1111,17 @@ impl Win {
                     self.navigate(path, true);
                 }
             }
+            Hit::Eject(i) => {
+                if let Some(p) = self.places.get(i) {
+                    let root = p.path.clone();
+                    // Dentro da unidade, o Finder segura a pasta aberta (e o vigia dela) e o
+                    // Windows recusa ejetar: sai antes para a pasta pessoal.
+                    if self.folder.starts_with(&root) {
+                        self.navigate(items::home(), true);
+                    }
+                    items::eject(&root);
+                }
+            }
             Hit::Trash => return Some(Cmd::Trash),
             Hit::Header(col) => {
                 if self.sort.0 == col {
@@ -1242,6 +1255,17 @@ impl Win {
         };
         self.redraw();
         cmd
+    }
+
+    /// Unidades mudaram (pen drive, ISO montada, DVD): refaz a seção Locais.
+    fn refresh_drives(&mut self) {
+        self.places.truncate(self.drives_from);
+        self.places.extend(items::drives());
+        // A pasta aberta era de uma unidade que saiu.
+        if !self.folder.as_os_str().is_empty() && !self.folder.exists() {
+            self.navigate(items::home(), true);
+        }
+        self.redraw();
     }
 
     // ---- Caminho no rodapé ------------------------------------------------------------------
@@ -1755,6 +1779,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_CHANGED => {
                 SetTimer(Some(hwnd), TIMER_CHANGED, 300, None);
                 LRESULT(0)
+            }
+            WM_DEVICECHANGE => {
+                // Chegou ou saiu um volume (DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE).
+                if matches!(wp.0, 0x8000 | 0x8004) {
+                    with_win(hwnd, |w| w.refresh_drives());
+                }
+                LRESULT(1)
             }
             WM_RENAME_END => {
                 if let Some((old, new)) = with_win(hwnd, |w| w.end_rename(wp.0 == 1)).flatten() {
