@@ -1,6 +1,7 @@
 //! Notificações do Windows (UserNotificationListener) para a Dynamic Island. A leitura roda numa
-//! thread à parte a cada [`poll`] (a topbar chama no timer de 2 s) e espelha a central do
-//! Windows em [`all`]. A primeira leitura só anota as que já existem; depois, a mais nova que
+//! thread à parte a cada [`poll`] e espelha a central do Windows em [`all`]. Quem dispara a
+//! leitura é o aviso `NotificationChanged` do Windows, na hora em que a central muda; o timer de
+//! 2 s da topbar fica só como reserva, se o aviso não puder ser ligado ou se perder algum. A primeira leitura só anota as que já existem; depois, a mais nova que
 //! ainda não foi vista vai para [`take`] (a island a mostra como cartão) e a topbar recebe
 //! [`WM_NOTICE`] sempre que a lista muda.
 //!
@@ -9,13 +10,14 @@
 //! balões do Windows somem, mas as notificações continuam chegando à central e à island.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::ApplicationModel::AppDisplayInfo;
-use windows::Foundation::Size;
+use windows::Foundation::{Size, TypedEventHandler};
 use windows::Storage::Streams::IRandomAccessStreamReference;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus as Access};
+use windows::UI::Notifications::UserNotificationChangedEventArgs;
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -54,6 +56,12 @@ impl Notice {
 }
 
 static READING: AtomicBool = AtomicBool::new(false);
+/// Um aviso chegou durante uma leitura: a thread lê de novo antes de sair.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// Janela que recebe [`WM_NOTICE`] (guardada para o aviso do Windows, que chega sem ela).
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+/// O aviso `NotificationChanged` já foi tentado (liga uma vez só, dando certo ou não).
+static HOOKED: AtomicBool = AtomicBool::new(false);
 /// Último status visto: 0 = nenhum ainda; 1 = liberado; 2 = negado.
 static ACCESS: AtomicU8 = AtomicU8::new(0);
 /// Ids já vistos; `None` até a primeira leitura (que só semeia).
@@ -107,28 +115,45 @@ pub fn request_access() {
 
 /// Relê em segundo plano; avisa `hwnd` com [`WM_NOTICE`] quando algo muda.
 pub fn poll(hwnd: HWND) {
+    TARGET.store(hwnd.0 as isize, Ordering::Release);
+    start();
+}
+
+/// Começa uma leitura; se já houver uma em andamento, ela relê ao terminar (o aviso que chegou
+/// no meio dela pode ser de uma notificação que ela não pegou).
+fn start() {
     if READING.swap(true, Ordering::AcqRel) {
+        AGAIN.store(true, Ordering::Release);
         return;
     }
-    let hwnd = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    std::thread::spawn(|| {
         unsafe {
             let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            match read() {
-                Ok(true) => {
-                    let _ = PostMessageW(Some(HWND(hwnd as _)), WM_NOTICE, WPARAM(0), LPARAM(0));
-                }
-                Ok(false) => {}
-                // Só a primeira falha de cada tipo, para não encher o log a cada 2 s.
-                Err(e) => {
-                    static LAST: Mutex<String> = Mutex::new(String::new());
-                    let msg = e.to_string();
-                    if let Ok(mut last) = LAST.lock()
-                        && *last != msg
-                    {
-                        crate::log::line(&format!("notificações: leitura falhou ({msg})"));
-                        *last = msg;
+            loop {
+                AGAIN.store(false, Ordering::Release);
+                match read() {
+                    Ok(true) => {
+                        let hwnd = TARGET.load(Ordering::Acquire);
+                        let _ = PostMessageW(Some(HWND(hwnd as _)), WM_NOTICE, WPARAM(0), LPARAM(0));
                     }
+                    Ok(false) => {}
+                    // Só a primeira falha de cada tipo, para não encher o log a cada 2 s.
+                    Err(e) => {
+                        static LAST: Mutex<String> = Mutex::new(String::new());
+                        let msg = e.to_string();
+                        if let Ok(mut last) = LAST.lock()
+                            && *last != msg
+                        {
+                            crate::log::line(&format!("notificações: leitura falhou ({msg})"));
+                            *last = msg;
+                        }
+                    }
+                }
+                if ACCESS.load(Ordering::Acquire) == 1 && !HOOKED.swap(true, Ordering::AcqRel) {
+                    hook();
+                }
+                if !AGAIN.load(Ordering::Acquire) {
+                    break;
                 }
             }
             if init {
@@ -137,6 +162,27 @@ pub fn poll(hwnd: HWND) {
         }
         READING.store(false, Ordering::Release);
     });
+}
+
+/// Liga o aviso do Windows: a cada notificação que entra ou sai da central, relê na hora. Só
+/// funciona com identidade de pacote e acesso liberado; se falhar, o timer de 2 s segue valendo.
+fn hook() {
+    let on = || -> windows::core::Result<()> {
+        let listener = UserNotificationListener::Current()?;
+        listener.NotificationChanged(&TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(
+            |_, _| {
+                start();
+                Ok(())
+            },
+        ))?;
+        // O aviso vive enquanto o leitor viver: esta referência fica até o dock fechar.
+        std::mem::forget(listener);
+        Ok(())
+    };
+    match on() {
+        Ok(()) => crate::log::line("notificações: aviso instantâneo ligado"),
+        Err(e) => crate::log::line(&format!("notificações: sem aviso instantâneo, fica o timer de 2 s ({e})")),
+    }
 }
 
 /// Apaga uma notificação (`Some(id)`) ou todas (`None`), aqui e na central do Windows.
@@ -258,8 +304,12 @@ fn read() -> windows::core::Result<bool> {
         *all = now;
     }
     if !fresh.is_empty() {
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
         for n in &fresh {
-            crate::log::line(&format!("notificações: nova de {}", n.app));
+            // O atraso entre o Windows criar a notificação e a island pegá-la.
+            let ms = (now - n.time).max(0) / 10_000;
+            crate::log::line(&format!("notificações: nova de {} (+{ms} ms)", n.app));
         }
         if let Ok(mut p) = PENDING.lock() {
             p.extend(fresh);
