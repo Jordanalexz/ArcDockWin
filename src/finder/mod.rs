@@ -138,6 +138,9 @@ pub(crate) struct Pick {
     pub(crate) title: String,
     /// Caixa do nome do arquivo (Salvar).
     edit: Option<HWND>,
+    /// Último arquivo cujo nome foi para a caixa por seleção (clicar de novo não apaga o que
+    /// foi digitado depois).
+    follow: Option<String>,
 }
 
 /// Pedido que chega do dock.
@@ -1464,14 +1467,33 @@ impl Win {
                 return;
             };
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            let stem = Path::new(name).file_stem().map_or(0, |s| s.to_string_lossy().encode_utf16().count());
-            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
             let _ = SetWindowSubclass(edit, Some(pick_edit_proc), 1, self.hwnd.0 as usize);
-            let _ = SetFocus(Some(edit));
             if let Some(p) = &mut self.pick {
                 p.edit = Some(edit);
             }
+            // No tamanho certo antes de selecionar: criada estreita, a caixa rolava até o fim
+            // do nome e ele ficava escondido.
+            self.place_pick_edit();
+            set_pick_name(edit, name);
+            let _ = SetFocus(Some(edit));
         }
+    }
+
+    /// Salvar: o arquivo selecionado sozinho (clique ou setas) dá o nome à caixa, como no
+    /// diálogo do Windows.
+    fn pick_follow(&mut self) {
+        let Some(edit) = self.pick.as_ref().filter(|p| p.save).and_then(|p| p.edit) else { return };
+        let names = self.selected();
+        let [one] = &names[..] else { return };
+        if self.pos_of(one).is_none_or(|p| self.entry(p).dir) {
+            return;
+        }
+        let Some(p) = self.pick.as_mut() else { return };
+        if p.follow.as_deref() == Some(one.as_str()) {
+            return;
+        }
+        p.follow = Some(one.clone());
+        set_pick_name(edit, one);
     }
 
     /// Põe a caixa do nome dentro do campo desenhado na faixa de baixo.
@@ -1531,9 +1553,7 @@ impl Win {
         match (p.save, p.edit) {
             (true, Some(edit)) => unsafe {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let _ = SetWindowTextW(edit, &HSTRING::from(name.as_str()));
-                let stem = path.file_stem().map_or(0, |s| s.to_string_lossy().encode_utf16().count());
-                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+                set_pick_name(edit, &name);
                 let _ = SetFocus(Some(edit));
             },
             (true, None) => {}
@@ -1897,6 +1917,19 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+/// Põe `name` na caixa do nome com o nome sem a extensão selecionado e o cursor no começo
+/// (com nome comprido, o começo fica à vista).
+fn set_pick_name(edit: HWND, name: &str) {
+    let stem = Path::new(name).file_stem().map_or(0, |s| s.to_string_lossy().encode_utf16().count());
+    unsafe {
+        let _ = SetWindowTextW(edit, &HSTRING::from(name));
+        // Âncora no fim do nome, ponta ativa (o cursor) no começo.
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(stem)), Some(LPARAM(0)));
+        const EM_SCROLLCARET: u32 = 0x00B7;
+        SendMessageW(edit, EM_SCROLLCARET, None, None);
+    }
+}
+
 unsafe extern "system" fn pick_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, parent: usize) -> LRESULT {
     unsafe {
         let parent = HWND(parent as *mut c_void);
@@ -1931,7 +1964,7 @@ fn open_picker(req: PickReq) -> Option<HWND> {
         let _ = SetWindowTextW(hwnd, &HSTRING::from(title.as_str()));
     }
     with_win(hwnd, |w| {
-        w.pick = Some(Pick { dialog, save: req.save, title, edit: None });
+        w.pick = Some(Pick { dialog, save: req.save, title, edit: None, follow: None });
         if req.save {
             w.create_pick_edit(&req.name);
         }
@@ -2118,6 +2151,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(c) = with_win(hwnd, |w| w.mouse_down(x, y)).flatten() {
                     run(hwnd, c);
                 }
+                with_win(hwnd, |w| w.pick_follow());
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
@@ -2207,6 +2241,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(c) = with_win(hwnd, |w| w.key(wp.0 as u16)).flatten() {
                     run(hwnd, c);
                 }
+                with_win(hwnd, |w| w.pick_follow());
                 LRESULT(0)
             }
             WM_SYSKEYDOWN => {
