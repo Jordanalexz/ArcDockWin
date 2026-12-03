@@ -729,9 +729,20 @@ pub fn activate(source: &str, windows: &[HWND]) {
     }
     unsafe {
         if windows.is_empty() {
-            // App da Store fixado pelo .exe: abre pelo AppUserModelID, como a barra do Windows.
-            let target = store_app_id(source).unwrap_or_else(|| source.to_string());
-            ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+            // Numa thread à parte: o ShellExecute leva de dezenas a centenas de ms (resolve o
+            // atalho, carrega extensões do shell, ativa app da Store) e, na thread do dock,
+            // congelaria a animação até o app começar a abrir.
+            let source = source.to_string();
+            std::thread::spawn(move || {
+                use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                // App da Store fixado pelo .exe: abre pelo AppUserModelID, como a barra do Windows.
+                let target = store_app_id(&source).unwrap_or(source);
+                ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+            });
             return;
         }
         let fg = GetForegroundWindow();
