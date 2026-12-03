@@ -8,6 +8,7 @@
 //! três botões coloridos à esquerda, e o fundo é o Mica. A lista de arquivos, os menus de
 //! contexto, copiar/colar e a Lixeira são os do próprio Windows (Shell).
 
+pub mod explorer;
 mod items;
 mod shell;
 mod view;
@@ -60,6 +61,8 @@ const CLASS: PCWSTR = w!("ArcDockWinFinder");
 const HOST_CLASS: PCWSTR = w!("ArcDockWinFinderHost");
 /// Marca do WM_COPYDATA com a pasta a abrir ("FIND").
 const COPY_TAG: usize = 0x4649_4E44;
+/// Mesmo pedido, mas para revelar o item na pasta de cima.
+const COPY_REVEAL: usize = 0x4649_4E45;
 
 const WM_LISTED: u32 = WM_APP + 1;
 const WM_ICON: u32 = WM_APP + 2;
@@ -188,13 +191,22 @@ fn key_down(vk: u16) -> bool {
 
 // ---- Entrada pelo processo ----------------------------------------------------------------
 
-/// `arcdockwin.exe --finder [pasta]`: abre o Finder e não sobe o dock. Devolve true se rodou.
+/// `arcdockwin.exe --finder [pasta ou arquivo]`: abre o Finder e não sobe o dock. Com um
+/// arquivo, abre a pasta dele com o arquivo selecionado. `--finder --reveal <item>` faz o
+/// mesmo com qualquer item, pasta inclusive ("Mostrar na pasta"). Devolve true se rodou.
 pub fn run_if_requested() -> bool {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--finder") {
         return false;
     }
-    let folder = args.next().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(items::home);
+    let mut next = args.next();
+    let reveal = next.as_deref() == Some("--reveal");
+    if reveal {
+        next = args.next();
+    }
+    let found = next.map(PathBuf::from).filter(|p| p.exists());
+    let reveal = reveal && found.is_some();
+    let folder = found.unwrap_or_else(items::home);
     crate::i18n::initialize();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -202,7 +214,7 @@ pub fn run_if_requested() -> bool {
         let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID));
         // Já tem um Finder aberto: entrega a pasta a ele (uma janela nova lá) e sai.
         let _mutex = CreateMutexW(None, true, w!("ArcDockWin.Finder"));
-        if GetLastError() == ERROR_ALREADY_EXISTS && forward(&folder) {
+        if GetLastError() == ERROR_ALREADY_EXISTS && forward(&folder, reveal) {
             return true;
         }
         let Ok(module) = GetModuleHandleW(None) else { return true };
@@ -220,7 +232,7 @@ pub fn run_if_requested() -> bool {
         let host = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: hinst, lpszClassName: HOST_CLASS, ..Default::default() };
         RegisterClassW(&host);
         let _ = CreateWindowExW(WINDOW_EX_STYLE(0), HOST_CLASS, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst), None);
-        if open_window(&folder, None).is_none() {
+        if open_window(&folder, reveal, None).is_none() {
             return true;
         }
         let mut msg = MSG::default();
@@ -234,10 +246,22 @@ pub fn run_if_requested() -> bool {
 
 /// Abre uma janela do Finder na pasta (ou na pasta pessoal) a partir do dock.
 pub fn launch(folder: Option<&Path>) {
+    spawn(folder, false);
+}
+
+/// Abre o Finder na pasta de cima de `item`, com ele selecionado.
+pub fn reveal(item: &Path) {
+    spawn(Some(item), true);
+}
+
+fn spawn(target: Option<&Path>, reveal: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--finder");
-    if let Some(f) = folder {
+    if reveal {
+        cmd.arg("--reveal");
+    }
+    if let Some(f) = target {
         cmd.arg(f);
     }
     if let Err(e) = cmd.spawn() {
@@ -251,7 +275,7 @@ pub fn icon_source() -> String {
 }
 
 /// Manda a pasta ao Finder que já está aberto. false se ele não respondeu.
-fn forward(folder: &Path) -> bool {
+fn forward(folder: &Path, reveal: bool) -> bool {
     unsafe {
         let Ok(host) = FindWindowExW(Some(HWND_MESSAGE), None, HOST_CLASS, None) else { return false };
         if host.is_invalid() {
@@ -262,7 +286,8 @@ fn forward(folder: &Path) -> bool {
         // Deixa o outro processo trazer a janela nova para a frente.
         let _ = AllowSetForegroundWindow(pid);
         let wide: Vec<u16> = folder.as_os_str().encode_wide_vec();
-        let data = COPYDATASTRUCT { dwData: COPY_TAG, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut c_void };
+        let tag = if reveal { COPY_REVEAL } else { COPY_TAG };
+        let data = COPYDATASTRUCT { dwData: tag, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut c_void };
         let mut result = 0usize;
         SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut result))
             .0
@@ -286,11 +311,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe {
         if msg == WM_COPYDATA {
             let data = &*(lp.0 as *const COPYDATASTRUCT);
-            if data.dwData == COPY_TAG && !data.lpData.is_null() {
+            if (data.dwData == COPY_TAG || data.dwData == COPY_REVEAL) && !data.lpData.is_null() {
                 let wide = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
                 let folder = PathBuf::from(String::from_utf16_lossy(wide));
-                let folder = if folder.is_dir() { folder } else { items::home() };
-                return LRESULT(open_window(&folder, None).is_some() as isize);
+                let (folder, reveal) = if folder.exists() { (folder, data.dwData == COPY_REVEAL) } else { (items::home(), false) };
+                return LRESULT(open_window(&folder, reveal, None).is_some() as isize);
             }
             return LRESULT(0);
         }
@@ -300,8 +325,20 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 // ---- Janela ---------------------------------------------------------------------------
 
-/// Cria uma janela do Finder. `near`: janela de onde veio (a nova abre um pouco deslocada).
-fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
+/// Pasta a abrir e, se `target` é um arquivo (ou `reveal`), o nome dele para selecionar.
+fn split_target(target: &Path, reveal: bool) -> (PathBuf, Option<String>) {
+    if (reveal || !target.is_dir())
+        && let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+    {
+        return (parent.to_path_buf(), Some(name.to_string_lossy().into_owned()));
+    }
+    (target.to_path_buf(), None)
+}
+
+/// Cria uma janela do Finder numa pasta (ou na pasta de um arquivo, com ele selecionado).
+/// `near`: janela de onde veio (a nova abre um pouco deslocada).
+fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> {
+    let (folder, select) = split_target(target, reveal);
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let mut pt = POINT::default();
@@ -389,7 +426,8 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         {
             let mut w = rc.borrow_mut();
-            w.navigate(folder.to_path_buf(), false);
+            w.navigate(folder, false);
+            w.then_select = select.map(|name| (name, false));
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -1208,7 +1246,7 @@ fn run(hwnd: HWND, cmd: Cmd) {
             }
         }
         Cmd::NewWindow(path) => {
-            open_window(&path, Some(hwnd));
+            open_window(&path, false, Some(hwnd));
         }
         Cmd::Trash => unsafe {
             let _ = windows::Win32::UI::Shell::ShellExecuteW(
