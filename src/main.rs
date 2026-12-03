@@ -12,6 +12,7 @@ mod brightness;
 mod calendar;
 mod usage;
 mod glass;
+mod hotcorners;
 mod guard;
 mod i18n;
 mod keyboard;
@@ -1759,6 +1760,7 @@ fn main() -> windows::core::Result<()> {
         wallpaper::prewarm();
         minimize::init();
         winkey::config_changed();
+        hotcorners::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
