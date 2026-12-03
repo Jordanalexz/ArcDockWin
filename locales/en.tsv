@@ -339,3 +339,5 @@ Folga para janelas maximizadas	Gap for maximized windows
 Terminal no estilo Mac	Mac-style Terminal
 Perfil padrão do Windows Terminal com o visual do Terminal do Mac	Default Windows Terminal profile with the look of the Mac Terminal
 Precisa do Windows Terminal instalado	Requires Windows Terminal
+Alt+Tab no estilo Mac	Mac-style Alt+Tab
+Um ícone por app; com o Alt segurado, Q fecha e H minimiza	One icon per app; while holding Alt, Q quits and H minimizes

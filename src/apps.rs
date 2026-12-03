@@ -727,6 +727,26 @@ pub fn refresh(apps: &mut Vec<App>, icon_size: i32) -> bool {
     changed
 }
 
+/// Apps abertos, agrupados como no dock, para o alternador (Alt+Tab): (key, source, janelas).
+/// O EnumWindows anda da janela mais à frente para a mais atrás, então a ordem Z serve de
+/// "usado por último": o primeiro app é o em foco e as janelas de cada um vêm da mais recente.
+pub fn open_apps_by_z() -> Vec<(String, String, Vec<HWND>)> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut hwnds as *mut _ as isize));
+    }
+    let mut procs: HashMap<u32, String> = HashMap::new();
+    let mut out: Vec<(String, String, Vec<HWND>)> = Vec::new();
+    for hwnd in hwnds {
+        let Some((key, source)) = window_app(hwnd, &mut procs) else { continue };
+        match out.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, windows)) => windows.push(hwnd),
+            None => out.push((key, source, vec![hwnd])),
+        }
+    }
+    out
+}
+
 /// (key, source) do app dono da janela.
 fn window_app(hwnd: HWND, procs: &mut HashMap<u32, String>) -> Option<(String, String)> {
     let mut pid = 0u32;

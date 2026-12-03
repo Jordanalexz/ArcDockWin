@@ -279,6 +279,15 @@ pub fn set_own_win_d(on: bool) {
     set_flag("own_win_d", on);
 }
 
+/// Alt+Tab no estilo do macOS (switcher.rs): um ícone por app. Desligado por padrão.
+pub fn mac_alt_tab() -> bool {
+    get("mac_alt_tab").is_some_and(|v| v == "1")
+}
+
+pub fn set_mac_alt_tab(on: bool) {
+    set_flag("mac_alt_tab", on);
+}
+
 /// Esconder o dock quando uma janela encosta nele.
 /// Lado da tela do dock: "bottom", "left" ou "right" (side.rs).
 pub fn dock_side() -> String {

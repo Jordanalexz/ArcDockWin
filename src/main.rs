@@ -40,6 +40,7 @@ mod settings;
 mod side;
 mod stacks;
 mod status;
+mod switcher;
 mod taskbar;
 mod teams;
 mod terminal;
@@ -1197,6 +1198,17 @@ fn with_docks(mut f: impl FnMut(&mut Dock)) {
     });
 }
 
+/// Ícone que um dock já carregou para o app `key`, se tiver resolução para `px` pixels (o
+/// alternador de apps reaproveita em vez de pedir de novo ao shell).
+pub fn dock_icon(key: &str, px: i32) -> Option<Pixmap> {
+    DOCKS.with(|docks| {
+        let docks = docks.try_borrow().ok()?;
+        // Um pouco menor ainda serve: a ampliação mal aparece e evita ir ao shell.
+        let big_enough = |d: &&Dock| d.icon_size * 100 >= px * 85;
+        docks.iter().filter(big_enough).find_map(|d| d.apps.iter().find(|a| a.key == key)?.icon.clone())
+    })
+}
+
 pub fn reload_pins() {
     with_docks(|dock| {
         dock.apps = apps::load_pinned(dock.icon_size);
@@ -2132,6 +2144,7 @@ fn main() -> windows::core::Result<()> {
         if config::terminal_profile() {
             std::thread::spawn(terminal::apply);
         }
+        switcher::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
@@ -2218,6 +2231,7 @@ unsafe fn teardown() {
     preview::shutdown();
     tooltip::shutdown();
     banner::shutdown();
+    switcher::shutdown();
     minimize::shutdown();
     deskclick::stop();
     finder::explorer::shutdown();

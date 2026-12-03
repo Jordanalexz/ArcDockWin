@@ -88,6 +88,7 @@ enum Opt {
     FinderFolders,
     OwnWinD,
     FinderDialogs,
+    MacAltTab,
     AutoUpdate,
     Terminal,
 }
@@ -359,6 +360,10 @@ fn toggle(o: Opt) {
             // Mexe em arquivos do Windows Terminal: fora da thread da janela.
             std::thread::spawn(crate::terminal::apply);
         }
+        Opt::MacAltTab => {
+            config::set_mac_alt_tab(!config::mac_alt_tab());
+            crate::switcher::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -626,6 +631,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Abrir e salvar arquivos no Finder",
                     "Os diálogos dos apps; com Shift, fica o do Windows",
                     config::finder_dialogs(),
+                ),
+                Row::ToggleSub(
+                    Opt::MacAltTab,
+                    "Alt+Tab no estilo Mac",
+                    "Um ícone por app; com o Alt segurado, Q fecha e H minimiza",
+                    config::mac_alt_tab(),
                 ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
