@@ -9,9 +9,11 @@
 //! contexto, copiar/colar e a Lixeira são os do próprio Windows (Shell).
 
 pub mod dialogs;
+mod info;
 mod items;
 mod preview;
 mod shell;
+mod tags;
 mod view;
 
 use std::cell::RefCell;
@@ -72,6 +74,8 @@ const WM_RENAME_END: u32 = WM_APP + 4;
 /// Enter ou Esc na caixa do nome do arquivo (modo escolher).
 const WM_PICK_OK: u32 = WM_APP + 5;
 const WM_PICK_CANCEL: u32 = WM_APP + 6;
+/// Etiquetas da pasta lidas (tags.rs).
+const WM_TAGS: u32 = WM_APP + 9;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ICONS: usize = 1;
 const TIMER_CHANGED: usize = 2;
@@ -125,6 +129,8 @@ pub(crate) enum Hit {
     /// Modo escolher: Cancelar e Abrir/Salvar.
     PickCancel,
     PickOk,
+    /// Etiqueta da barra lateral (filtra a pasta pela cor).
+    Tag(u8),
 }
 
 /// Janela escolhendo um arquivo por um diálogo Abrir/Salvar de outro app (dialogs.rs).
@@ -214,6 +220,8 @@ pub(crate) struct Win {
     then_select: Option<(String, bool)>,
     /// Modo escolher (diálogo Abrir/Salvar de outro app).
     pub(crate) pick: Option<Pick>,
+    /// Só os itens com esta etiqueta (clique na cor da barra lateral).
+    tag_filter: Option<u8>,
 }
 
 thread_local! {
@@ -490,6 +498,7 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             free: None,
             then_select: None,
             pick: None,
+            tag_filter: None,
         };
         let rc = Rc::new(RefCell::new(win));
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
@@ -574,6 +583,8 @@ enum Cmd {
     DragOut(Vec<String>),
     Rename(String, String),
     NewWindow(PathBuf),
+    /// Obter Informações dos itens (vazio: a pasta aberta).
+    Info(Vec<String>),
     Trash,
     SysCommand(u32),
 }
@@ -700,6 +711,7 @@ impl Win {
         self.search.clear();
         self.search_focus = false;
         self.path_edit = None;
+        self.tag_filter = None;
         self.error = None;
         self.title = items::folder_title(&self.folder, &self.places);
         unsafe {
@@ -775,6 +787,8 @@ impl Win {
             }
         }
         self.rearrange();
+        // Etiquetas numa passada à parte: a lista aparece sem esperar por elas.
+        tags::scan(self.hwnd, WM_TAGS, &self.folder, &self.items);
         if let Some((file, rename)) = self.then_select.take()
             && let Some(pos) = self.pos_of(&file)
         {
@@ -792,6 +806,9 @@ impl Win {
     /// Recalcula a vista (filtro, ocultos, ordem) e tira da seleção o que sumiu.
     fn rearrange(&mut self) {
         self.view = items::arrange(&self.items, &self.search, self.show_hidden, self.sort.0, self.sort.1);
+        if let Some(t) = self.tag_filter {
+            self.view.retain(|&i| tags::of(&self.folder, &self.items[i].file) & (1 << t) != 0);
+        }
         let visible: HashSet<&str> = self.view.iter().map(|&i| self.items[i].file.as_str()).collect();
         self.sel.retain(|f| visible.contains(f.as_str()));
         if self.cursor.as_deref().is_some_and(|c| !visible.contains(c)) {
@@ -1247,6 +1264,11 @@ impl Win {
             Hit::Trash => return Some(Cmd::Trash),
             Hit::PickOk => self.pick_ok(),
             Hit::PickCancel => self.finish(None),
+            Hit::Tag(t) => {
+                self.tag_filter = if self.tag_filter == Some(t) { None } else { Some(t) };
+                self.scroll = 0.0;
+                self.rearrange();
+            }
             Hit::Header(col) => {
                 if self.sort.0 == col {
                     self.sort.1 = !self.sort.1;
@@ -1342,6 +1364,7 @@ impl Win {
                 None
             }
             v if ctrl && v == b'N' as u16 => Some(Cmd::NewWindow(self.folder.clone())),
+            v if ctrl && v == b'I' as u16 => Some(Cmd::Info(names)),
             v if ctrl && v == b'W' as u16 => Some(Cmd::SysCommand(SC_CLOSE)),
             v if ctrl && v == b'F' as u16 => {
                 self.search_focus = true;
@@ -1802,17 +1825,55 @@ fn refresh_favorites_everywhere() {
     }
 }
 
+/// As etiquetas mudaram: redesenha as janelas do Finder (refazendo o filtro por cor) e as de
+/// Informações.
+fn tags_changed() {
+    let wins: Vec<Rc<RefCell<Win>>> = WINS.with(|w| w.borrow().values().cloned().collect());
+    for rc in wins {
+        if let Ok(mut w) = rc.try_borrow_mut() {
+            if w.tag_filter.is_some() {
+                w.rearrange();
+            }
+            w.redraw();
+        }
+    }
+    info::tags_changed();
+}
+
+/// Sem janelas do Finder nem de Informações abertas, o processo termina.
+fn quit_if_idle() {
+    if WINS.with(|w| w.borrow().is_empty()) && info::count() == 0 {
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
 /// Executa o que precisa da janela solta (menus, diálogos e arrastar rodam laços próprios).
 fn run(hwnd: HWND, cmd: Cmd) {
     let Some(folder) = with_win(hwnd, |w| w.folder.clone()) else { return };
     match cmd {
         Cmd::Menu(names, pt, extended) => {
             let fav = with_win(hwnd, |w| w.favorite_action(&names)).flatten();
-            match shell::show_menu(hwnd, &folder, &names, pt, extended, fav.as_ref().map(|f| f.0.as_str())) {
+            // Topo do menu, a parte do Finder: Obter Informações (0), Etiquetas (1 a 7, só
+            // com itens selecionados) e o favorito (o último).
+            let paths: Vec<PathBuf> = names.iter().map(|n| folder.join(n)).collect();
+            let scale = with_win(hwnd, |w| w.scale).unwrap_or(1.0);
+            let tag_menu = (!paths.is_empty()).then(|| tags::Submenu::new(&paths, scale));
+            let mut top = vec![shell::Top::Item(tr("Obter Informações"))];
+            top.extend(tag_menu.as_ref().map(|t| t.top()));
+            top.extend(fav.as_ref().map(|f| shell::Top::Item(f.0.clone())));
+            let colors = if tag_menu.is_some() { tags::COLORS.len() } else { 0 };
+            match shell::show_menu(hwnd, &folder, &names, pt, extended, &top) {
                 shell::MenuResult::Rename => {
                     with_win(hwnd, |w| w.start_rename());
                 }
-                shell::MenuResult::Extra => {
+                shell::MenuResult::Extra(0) => info::open(hwnd, &folder, &names),
+                shell::MenuResult::Extra(i) if i <= colors => {
+                    if let Err(e) = tags::toggle(&paths, (i - 1) as u8) {
+                        tags::set_notice(hwnd, e);
+                    }
+                    tags_changed();
+                }
+                shell::MenuResult::Extra(_) => {
                     if let Some((_, add, paths)) = fav {
                         if add {
                             items::add_favorites(&paths);
@@ -1846,6 +1907,7 @@ fn run(hwnd: HWND, cmd: Cmd) {
         Cmd::NewWindow(path) => {
             open_window(&path, Some(hwnd));
         }
+        Cmd::Info(names) => info::open(hwnd, &folder, &names),
         Cmd::Trash => unsafe {
             let _ = windows::Win32::UI::Shell::ShellExecuteW(
                 Some(hwnd),
@@ -2265,6 +2327,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(1)
             }
+            WM_TAGS => {
+                tags::scanned(lp);
+                with_win(hwnd, |w| {
+                    if w.tag_filter.is_some() {
+                        w.rearrange();
+                    }
+                    w.redraw();
+                });
+                LRESULT(0)
+            }
             WM_PICK_OK => {
                 with_win(hwnd, |w| w.pick_ok());
                 LRESULT(0)
@@ -2304,6 +2376,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DESTROY => {
                 shell::cancel_icons(hwnd);
+                tags::forget(hwnd);
                 let _ = RemovePropW(hwnd, dialogs::PROP);
                 let rc = WINS.with(|w| w.borrow_mut().remove(&(hwnd.0 as isize)));
                 if let Some(rc) = rc
@@ -2314,9 +2387,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = DeleteObject(HGDIOBJ(f.0));
                     }
                 }
-                if WINS.with(|w| w.borrow().is_empty()) {
-                    PostQuitMessage(0);
-                }
+                quit_if_idle();
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

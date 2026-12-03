@@ -42,6 +42,9 @@ pub struct Entry {
     pub hidden: bool,
     /// Arquivo de nuvem ainda não baixado (OneDrive e afins): ler o conteúdo dispara o download.
     pub cloud: bool,
+    /// Item de nuvem que ainda não está no disco (arquivo não baixado ou pasta não populada):
+    /// nem as etiquetas são lidas, para não acordar o provedor de nuvem.
+    pub remote: bool,
     /// Nome em UTF-16 com zero no fim, para a comparação "natural" do Windows (2 antes de 10).
     wide: Vec<u16>,
 }
@@ -105,6 +108,7 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, u32> {
                     kind,
                     hidden,
                     cloud: !dir && attrs & remote != 0,
+                    remote: attrs & remote != 0,
                     wide,
                 });
             }
@@ -579,7 +583,7 @@ mod tests {
     fn entry(name: &str, dir: bool, size: u64) -> Entry {
         let mut wide: Vec<u16> = name.encode_utf16().collect();
         wide.push(0);
-        Entry { name: name.into(), file: name.into(), dir, size, modified: 0, kind: String::new(), hidden: false, cloud: false, wide }
+        Entry { name: name.into(), file: name.into(), dir, size, modified: 0, kind: String::new(), hidden: false, cloud: false, remote: false, wide }
     }
 
     #[test]
