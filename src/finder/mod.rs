@@ -1292,7 +1292,8 @@ impl Win {
 
     /// Vai para o caminho digitado: pasta abre; arquivo abre a pasta dele com ele selecionado.
     fn go_typed(&mut self, text: &str) {
-        let text = expand_env(text.trim().trim_matches('"').trim());
+        // Sem a barra do fim ("Documents\"), senão ela aparece no rodapé.
+        let text = expand_env(text.trim().trim_matches('"').trim()).trim_end_matches(['\\', '/']).to_string();
         if text.is_empty() {
             self.path_edit = None;
             return;
