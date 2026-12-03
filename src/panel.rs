@@ -782,6 +782,18 @@ impl Text {
         unsafe { self.dwrite.CreateTextLayout(text, self.font(font), w.max(1.0), h.max(1.0)).ok() }
     }
 
+    /// Largura de `text` em px na fonte `font` (ex.: para pôr o cursor depois do texto).
+    pub(crate) fn width(&self, text: &str, font: Font) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        self.layout(&text, font, 10_000.0, 100.0)
+            .and_then(|l| unsafe {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).ok()?;
+                Some(m.widthIncludingTrailingWhitespace)
+            })
+            .unwrap_or(0.0)
+    }
+
     /// Desenha os textos direto na DIB `memdc` (`w` × `h`).
     pub(crate) fn draw(&self, memdc: HDC, w: i32, h: i32, texts: &[TextOp]) {
         unsafe {

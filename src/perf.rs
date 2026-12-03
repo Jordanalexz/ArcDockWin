@@ -24,12 +24,14 @@ use windows::core::{PCSTR, PCWSTR, w};
 use crate::panel::{self, Event, PanelContent, Widget};
 
 const TASKMGR: u32 = 1;
+const ACTIVITY: u32 = 2;
 
 // Glifos da Segoe Fluent Icons.
 const GLYPH_RAM: u16 = 0xE964;
 const GLYPH_GPU: u16 = 0xE7F4;
 const GLYPH_TEMP: u16 = 0xE9CA;
 const GLYPH_ACTIVITY: u16 = 0xE9D9;
+const GLYPH_CHART: u16 = 0xE9D2;
 const INTERVAL: Duration = Duration::from_secs(1);
 
 /// Uma leitura; `None` = indisponível.
@@ -144,14 +146,23 @@ impl PanelContent for PerfPanel {
             temp("CPU", s.cpu_temp),
             temp("GPU", s.gpu_temp),
             Widget::Separator,
+            Widget::Row { id: ACTIVITY, glyph: Some(GLYPH_CHART), text: "Abrir Monitor de Atividade".into(), sub: None, selected: false },
             Widget::Row { id: TASKMGR, glyph: Some(GLYPH_ACTIVITY), text: "Abrir Gerenciador de Tarefas".into(), sub: None, selected: false },
         ]
     }
 
     fn event(&mut self, ev: Event) -> bool {
-        if let Event::Click(TASKMGR) = ev {
-            unsafe { ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), None, None, SW_SHOWNORMAL) };
-            panel::close();
+        match ev {
+            Event::Click(TASKMGR) => {
+                unsafe { ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), None, None, SW_SHOWNORMAL) };
+                panel::close();
+            }
+            Event::Click(ACTIVITY) => {
+                // Antes de fechar: com o painel em primeiro plano, a janela pode ir para a frente.
+                crate::activity::open();
+                panel::close();
+            }
+            _ => {}
         }
         false
     }

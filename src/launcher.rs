@@ -107,6 +107,11 @@ const ACTIONS: [(u32, u16, &str, &str); 5] = [
     (power::SHUTDOWN, 0xE7E8, "Desligar", "desligar shutdown"),
 ];
 
+/// Monitor de Atividade: nome e outras palavras (sem acento) para a busca.
+const ACTIVITY: (&str, &str) =
+    ("Monitor de Atividade", "monitor atividade processos gerenciador tarefas cpu memoria activity task manager");
+const ACTIVITY_KEY: &str = "int:activity";
+
 /// Apps, documentos e ícones já carregados, para o lançador abrir na hora (montar a lista de
 /// apps leva ~200 ms).
 static APPS: Mutex<Option<Arc<Vec<Entry>>>> = Mutex::new(None);
@@ -299,6 +304,8 @@ enum Target {
     Calc(String),
     /// Busca nos arquivos pelo Explorador.
     Find,
+    /// Monitor de Atividade do próprio ArcDockWin.
+    Activity,
 }
 
 struct Hit {
@@ -507,6 +514,13 @@ impl Launcher {
                 Some(hit(Target::App(i), e.name.clone(), t, launches(&app_key(e)), u8::from(!e.useful)))
             })
             .collect();
+        // Apps do próprio ArcDockWin entram junto com os instalados.
+        if len >= 2 {
+            let shown = tr(ACTIVITY.0);
+            if let Some(t) = tier_with(&shown, ACTIVITY.1, &q, &words).or_else(|| tier_with(ACTIVITY.0, ACTIVITY.1, &q, &words)) {
+                apps.push(hit(Target::Activity, shown, t, launches(ACTIVITY_KEY), 0));
+            }
+        }
         let mut settings: Vec<Hit> = if len < 2 {
             Vec::new()
         } else {
@@ -578,7 +592,7 @@ impl Launcher {
     /// Resto do nome do melhor resultado depois do que foi digitado (autocompletar).
     fn completion(&self) -> String {
         let Some(best) = &self.best else { return String::new() };
-        if !matches!(best.target, Target::App(_) | Target::Setting(_) | Target::Action(_) | Target::Doc(_)) {
+        if !matches!(best.target, Target::App(_) | Target::Setting(_) | Target::Action(_) | Target::Doc(_) | Target::Activity) {
             return String::new();
         }
         let (name, q) = (&best.text, &self.query);
@@ -598,6 +612,7 @@ impl Launcher {
             Target::Action(i) => (None, ACTIONS[*i].1),
             Target::Calc(_) => (None, 0xE8EF),
             Target::Find => (None, 0xE721),
+            Target::Activity => (None, 0xE9D2),
         };
         // Na linha selecionada, o que o Enter faz (e o Tab, se houver o que completar).
         let hint = if pos != self.sel {
@@ -654,6 +669,10 @@ impl Launcher {
             Target::Action(i) => {
                 count_launch(format!("act:{}", ACTIONS[i].2));
                 power::run(ACTIONS[i].0);
+            }
+            Target::Activity => {
+                count_launch(ACTIVITY_KEY.into());
+                crate::activity::open();
             }
             Target::Calc(text) => copy_text(&text),
             Target::Find => {
