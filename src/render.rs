@@ -8,6 +8,7 @@ use tiny_skia::{
 };
 
 use crate::apps::App;
+use crate::side::Side;
 
 pub struct Metrics {
     pub base: f32,   // tamanho normal do ícone
@@ -20,6 +21,9 @@ pub struct Metrics {
     pub range: f32,  // raio de alcance do zoom
     pub radius: f32, // arredondamento do fundo
     pub dot: f32,    // raio do indicador de app aberto
+    /// Lado da tela (side.rs): o desenho é sempre deitado; os ícones saem virados para ficar
+    /// em pé depois do giro.
+    pub side: Side,
 }
 
 impl Metrics {
@@ -42,6 +46,7 @@ impl Metrics {
             // No máximo meia altura: o máximo vira uma pílula.
             radius: (config::dock_radius() * scale).min(base / 2.0 + pad),
             dot: 1.7 * scale,
+            side: Side::current(),
         }
     }
 
@@ -155,9 +160,23 @@ pub enum Item<'a> {
     Mini { icon: Option<&'a Pixmap>, aspect: f32 },
 }
 
+/// Transformação do quadrado de um ícone (lado `s`, canto em `x0`, `y0` no desenho deitado):
+/// leva o ícone em pé (coordenadas locais 0..s) para o desenho, já virado ao contrário do
+/// giro que o lado aplica na janela.
+pub fn upright(side: Side, x0: f32, y0: f32, s: f32) -> Transform {
+    match side {
+        Side::Bottom => Transform::from_translate(x0, y0),
+        // Na janela: x = espessura - v, y = u.
+        Side::Left => Transform::from_row(0.0, -1.0, 1.0, 0.0, x0, y0 + s),
+        // Na janela: x = v, y = u.
+        Side::Right => Transform::from_row(0.0, 1.0, 1.0, 0.0, x0, y0),
+    }
+}
+
 /// Retângulo da miniatura dentro do quadrado do ícone (esquerda, topo, direita, base), na
-/// proporção da janela.
-pub fn mini_rect(slot: &Slot, icon_bottom: f32, aspect: f32) -> (f32, f32, f32, f32) {
+/// proporção da janela (no desenho deitado: nas laterais, largura e altura trocadas).
+pub fn mini_rect(slot: &Slot, icon_bottom: f32, aspect: f32, side: Side) -> (f32, f32, f32, f32) {
+    let aspect = if side.vertical() { 1.0 / aspect.max(0.01) } else { aspect };
     let inset = slot.size * 0.06;
     let side = slot.size - 2.0 * inset;
     let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
@@ -239,7 +258,7 @@ pub fn draw(
         let app = match item {
             Item::App(app) => *app,
             Item::Mini { icon, aspect } => {
-                draw_mini(pm, slot, icon_bottom, *icon, *aspect, &icon_paint);
+                draw_mini(pm, slot, icon_bottom, *icon, *aspect, &icon_paint, m.side);
                 continue;
             }
         };
@@ -249,14 +268,15 @@ pub fn draw(
         let (lift, alert) = crate::attention::state(&app.windows);
         let y = icon_bottom - slot.size;
         let y = y - lift * y.min(slot.size * 0.5);
+        let up = upright(m.side, sx, y, slot.size);
         match &app.icon {
             // O ícone como ele é, ocupando o espaço do app (sem caixa por trás).
             Some(icon) => {
                 let (iw, ih) = (icon.width() as f32, icon.height() as f32);
                 let s = slot.size / iw.max(ih);
-                let ox = sx + (slot.size - iw * s) / 2.0;
-                let oy = y + (slot.size - ih * s) / 2.0;
-                let tr = Transform::from_row(s, 0.0, 0.0, s, ox, oy);
+                let ox = (slot.size - iw * s) / 2.0;
+                let oy = (slot.size - ih * s) / 2.0;
+                let tr = up.pre_concat(Transform::from_row(s, 0.0, 0.0, s, ox, oy));
                 pm.draw_pixmap(0, 0, icon.as_ref(), &icon_paint, tr, None);
             }
             None => {
@@ -267,7 +287,10 @@ pub fn draw(
         }
         if alert {
             let r = m.dot * 2.5;
-            if let Some(badge) = PathBuilder::from_circle(sx + slot.size - r, y + r, r) {
+            // No canto de cima à direita do ícone em pé.
+            let mut c = [Point::from_xy(slot.size - r, r)];
+            up.map_points(&mut c);
+            if let Some(badge) = PathBuilder::from_circle(c[0].x, c[0].y, r) {
                 pm.fill_path(&badge, &solid([255, 59, 48, 255]), FillRule::Winding, id, None);
             }
         }
@@ -348,12 +371,20 @@ pub fn glass_sheen(pm: &mut tiny_skia::PixmapMut, l: f32, t: f32, r: f32, b: f32
 
 /// Janela minimizada: abre um furo na tinta do fundo onde a miniatura aparece (com alfa 1, para
 /// o clique continuar no dock) e põe o ícone do app no canto de baixo, à direita.
-fn draw_mini(pm: &mut Pixmap, slot: &Slot, icon_bottom: f32, icon: Option<&Pixmap>, aspect: f32, paint: &PixmapPaint) {
+fn draw_mini(
+    pm: &mut Pixmap,
+    slot: &Slot,
+    icon_bottom: f32,
+    icon: Option<&Pixmap>,
+    aspect: f32,
+    paint: &PixmapPaint,
+    side_of: Side,
+) {
     if slot.size < 1.0 {
         return;
     }
     let id = Transform::identity();
-    let (l, t, r, b) = mini_rect(slot, icon_bottom, aspect);
+    let (l, t, r, b) = mini_rect(slot, icon_bottom, aspect, side_of);
     if let Some(hole) = rounded_rect(l, t, r - l, b - t, mini_radius(slot)) {
         let mut p = solid([0, 0, 0, 1]);
         p.blend_mode = tiny_skia::BlendMode::Source;
@@ -366,10 +397,12 @@ fn draw_mini(pm: &mut Pixmap, slot: &Slot, icon_bottom: f32, icon: Option<&Pixma
         pm.fill_rect(rect, &p, id, None);
     }
     let Some(icon) = icon else { return };
+    // No canto de baixo à direita da miniatura em pé.
     let side = slot.size * 0.42;
     let s = side / (icon.width().max(icon.height()) as f32);
-    let (ox, oy) = (slot.x + slot.dx + slot.size - side, icon_bottom - side);
-    pm.draw_pixmap(0, 0, icon.as_ref(), paint, Transform::from_row(s, 0.0, 0.0, s, ox, oy), None);
+    let up = upright(side_of, slot.x + slot.dx, icon_bottom - slot.size, slot.size);
+    let o = slot.size - side;
+    pm.draw_pixmap(0, 0, icon.as_ref(), paint, up.pre_concat(Transform::from_row(s, 0.0, 0.0, s, o, o)), None);
 }
 
 fn solid([r, g, b, a]: [u8; 4]) -> Paint<'static> {

@@ -441,6 +441,10 @@ pub trait PanelContent {
     fn above(&self) -> bool {
         false
     }
+    /// Item de um dock na lateral: abre ao lado dele, do lado de dentro (side.rs).
+    fn beside(&self) -> Option<crate::side::Side> {
+        None
+    }
     /// `true`: vidro mais transparente e cantos bem arredondados (Central de Controle).
     fn liquid(&self) -> bool {
         false
@@ -1145,7 +1149,14 @@ impl Panel {
             y += h;
         }
         let above = self.content.above();
-        let room = if above { self.item.top - self.work.top } else { self.work.bottom - self.item.bottom };
+        let beside = self.content.beside();
+        let room = if beside.is_some() {
+            self.work.bottom - self.work.top
+        } else if above {
+            self.item.top - self.work.top
+        } else {
+            self.work.bottom - self.item.bottom
+        };
         let max_h = room as f32 - (GAP + SHADOW) * s;
         self.h = (y + pad).min(max_h).ceil() as i32;
         self.widgets = placed;
@@ -1163,6 +1174,12 @@ impl Panel {
         } else {
             self.item.bottom + (GAP * s).round() as i32
         };
+        // Dock na lateral: ao lado do item, centrado nele, dentro da área de trabalho.
+        if let Some(b) = beside {
+            let area = RECT { left: self.work.left, top: self.work.top, right: self.work.right, bottom: self.work.bottom };
+            let p = b.popup(POINT { x: self.item.left, y: self.item.top }, self.w, self.h, (GAP * s).round() as i32, area, side);
+            (self.x, self.y) = (p.x, p.y);
+        }
 
         let (m, mt) = self.margins();
         let bw = self.w + 2 * m as i32;

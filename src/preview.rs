@@ -246,7 +246,12 @@ fn tick() {
         unsafe {
             let _ = GetWindowRect(s.hwnd, &mut rc);
         }
-        rc.bottom = rc.bottom.max(s.anchor.y + (12.0 * s.scale) as i32);
+        let bridge = (12.0 * s.scale) as i32;
+        match crate::side::Side::current() {
+            crate::side::Side::Bottom => rc.bottom = rc.bottom.max(s.anchor.y + bridge),
+            crate::side::Side::Left => rc.left = rc.left.min(s.anchor.x - bridge),
+            crate::side::Side::Right => rc.right = rc.right.max(s.anchor.x + bridge),
+        }
         let inside = cursor.x >= rc.left && cursor.x < rc.right && cursor.y >= rc.top && cursor.y < rc.bottom;
         match &s.target {
             Some(t) if s.dock_hover && t.key == s.key => {
@@ -343,9 +348,9 @@ fn show(t: &Target) {
         let width = 2 * px(PAD) + cols * px(TILE_W) + (cols - 1) * px(GAP);
         let height = 2 * px(PAD) + rows * tile_h + (rows - 1) * px(GAP);
 
-        let mut x = t.anchor.x - width / 2;
-        x = x.clamp(mon.left + px(8), (mon.right - width - px(8)).max(mon.left + px(8)));
-        let y = (t.anchor.y - height - px(ABOVE_ICON)).max(mon.top + px(8));
+        // Do lado de dentro do dock (acima dele, ou ao lado nas laterais).
+        let p = crate::side::Side::current().popup(t.anchor, width, height, px(ABOVE_ICON), mon, px(8));
+        let (x, y) = (p.x, p.y);
 
         let mut tiles = Vec::with_capacity(wins.len());
         for (i, &win) in wins.iter().enumerate() {
