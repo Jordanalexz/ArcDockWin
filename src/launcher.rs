@@ -22,8 +22,9 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SEE_MASK_IDLIST,
+    ILGetSize, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderItem,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, SW_SHOWNORMAL, WM_APP};
 use windows::core::{HSTRING, w};
@@ -111,6 +112,11 @@ const ACTIONS: [(u32, u16, &str, &str); 5] = [
 /// apps leva ~200 ms).
 static APPS: Mutex<Option<Arc<Vec<Entry>>>> = Mutex::new(None);
 static DOCS: Mutex<Option<Arc<Vec<Doc>>>> = Mutex::new(None);
+/// Tarefas do Painel de Controle (a pasta "Todas as Tarefas" do Windows, ~200 itens no idioma do
+/// sistema). Lidas uma vez: não mudam enquanto o PC está ligado.
+static TASKS: Mutex<Option<Arc<Vec<Task>>>> = Mutex::new(None);
+/// Pasta "Todas as Tarefas" do Painel de Controle.
+const ALL_TASKS: &str = "shell:::{ED7BA470-8E54-465E-825C-99712043E01C}";
 static ICONS: LazyLock<Mutex<HashMap<String, Option<Pixmap>>>> = LazyLock::new(Default::default);
 static LOADING: AtomicBool = AtomicBool::new(false);
 /// Quando a última pré-carga começou: abrir o lançador várias vezes seguidas não relê tudo.
@@ -170,6 +176,12 @@ pub fn preload() {
         }
         let all = installed();
         let docs = recent_docs();
+        if TASKS.lock().is_ok_and(|t| t.is_none()) {
+            let tasks = control_panel_tasks();
+            if let Ok(mut t) = TASKS.lock() {
+                *t = Some(Arc::new(tasks));
+            }
+        }
         // Os mais abertos primeiro: são os que aparecem como melhor resultado.
         let mut first: Vec<&Entry> = all.iter().filter(|e| e.useful).collect();
         first.sort_by_key(|e| Reverse(launches(&app_key(e))));
@@ -288,12 +300,85 @@ fn recent_docs() -> Vec<Doc> {
     list.into_iter().take(MAX_RECENT).map(|(_, d)| d).collect()
 }
 
+/// Tarefa do Painel de Controle.
+struct Task {
+    name: String,
+    key: String,
+    /// Endereço de análise: só identifica a tarefa (contagem de aberturas). O Windows não o
+    /// aceita de volta para abrir.
+    path: String,
+    /// Lista de identificadores (PIDL) da tarefa, copiada: é por ela que a tarefa abre.
+    pidl: Vec<u8>,
+}
+
+/// Tarefas do Painel de Controle ("Alterar o funcionamento do mouse", "Gerenciador de
+/// Dispositivos"...), com o nome no idioma do Windows. As que repetem uma página de
+/// [`SETTINGS`] ficam de fora.
+fn control_panel_tasks() -> Vec<Task> {
+    let settings: Vec<String> = SETTINGS.iter().flat_map(|(n, _, _)| [fold(n), fold(&tr(n))]).collect();
+    let mut list = Vec::new();
+    unsafe {
+        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(ALL_TASKS), None) else {
+            return list;
+        };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return list };
+        loop {
+            let mut got = [None];
+            let mut n = 0;
+            if items.Next(&mut got, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            let Some(item) = got[0].take() else { break };
+            let text = |sigdn| {
+                let p = item.GetDisplayName(sigdn).ok()?;
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            };
+            let (Some(name), Some(path)) = (text(SIGDN_NORMALDISPLAY), text(SIGDN_DESKTOPABSOLUTEPARSING)) else {
+                continue;
+            };
+            let key = fold(&name);
+            if settings.contains(&key) || list.iter().any(|t: &Task| t.key == key) {
+                continue;
+            }
+            let Ok(pidl) = SHGetIDListFromObject(&item) else { continue };
+            let size = ILGetSize(Some(pidl)) as usize;
+            let bytes = std::slice::from_raw_parts(pidl as *const u8, size).to_vec();
+            CoTaskMemFree(Some(pidl as *const _));
+            if size == 0 {
+                continue;
+            }
+            list.push(Task { name, key, path, pidl: bytes });
+        }
+    }
+    list
+}
+
+/// Abre uma tarefa do Painel de Controle pela lista de identificadores (PIDL).
+fn open_task(task: &Task) {
+    unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST,
+            lpIDList: task.pidl.as_ptr() as *mut _,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            crate::log::line(&format!("lançador: falha ao abrir a tarefa ({e}): {}", task.path));
+        }
+    }
+}
+
 /// O que uma linha abre.
 #[derive(Clone)]
 enum Target {
     App(usize),
     Doc(usize),
     Setting(usize),
+    /// Tarefa do Painel de Controle (índice em [`TASKS`]).
+    Task(usize),
     Action(usize),
     /// Conta ou conversão: o texto copiado.
     Calc(String),
@@ -321,6 +406,7 @@ impl Hit {
 struct Launcher {
     all: Arc<Vec<Entry>>,
     docs: Arc<Vec<Doc>>,
+    tasks: Arc<Vec<Task>>,
     query: String,
     /// Melhor resultado (linha grande) e o título dele.
     best: Option<Hit>,
@@ -348,9 +434,10 @@ pub fn toggle() {
         let cached = APPS.lock().ok().and_then(|a| a.clone());
         let all = cached.unwrap_or_else(|| Arc::new(installed()));
         let docs = DOCS.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
+        let tasks = TASKS.lock().ok().and_then(|t| t.clone()).unwrap_or_default();
         // Atualiza em segundo plano para a próxima vez (app instalado, documento novo).
         preload();
-        let mut l = Launcher { all, docs, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0 };
+        let mut l = Launcher { all, docs, tasks, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0 };
         l.filter("");
         Box::new(l)
     });
@@ -518,6 +605,15 @@ impl Launcher {
                     let t = tier_with(&shown, kw, &q, &words).or_else(|| tier_with(name, kw, &q, &words))?;
                     Some(hit(Target::Setting(i), shown, t, launches(&format!("set:{uri}")), 0))
                 })
+                .chain(self.tasks.iter().enumerate().filter_map(|(i, d)| {
+                    let t = tier(&d.key, &q, &words)?;
+                    // Com 2 letras, só o começo de uma palavra: são ~200 tarefas.
+                    if len < 3 && t > 1 {
+                        return None;
+                    }
+                    // Atrás das páginas das Configurações com o mesmo nível.
+                    Some(hit(Target::Task(i), d.name.clone(), t, launches(&format!("task:{}", d.path)), 1))
+                }))
                 .collect()
         };
         // Ações só com 3 letras: "d" e Enter não podem desligar o PC.
@@ -578,7 +674,7 @@ impl Launcher {
     /// Resto do nome do melhor resultado depois do que foi digitado (autocompletar).
     fn completion(&self) -> String {
         let Some(best) = &self.best else { return String::new() };
-        if !matches!(best.target, Target::App(_) | Target::Setting(_) | Target::Action(_) | Target::Doc(_)) {
+        if !matches!(best.target, Target::App(_) | Target::Setting(_) | Target::Task(_) | Target::Action(_) | Target::Doc(_)) {
             return String::new();
         }
         let (name, q) = (&best.text, &self.query);
@@ -595,6 +691,7 @@ impl Launcher {
             Target::App(i) => (icon_or_request(&app_source(&self.all[*i]), icon_px(big)), 0xE71D),
             Target::Doc(i) => (icon_or_request(&self.docs[*i].path, icon_px(big)), 0xE8A5),
             Target::Setting(_) => (None, 0xE713),
+            Target::Task(_) => (None, 0xE713),
             Target::Action(i) => (None, ACTIONS[*i].1),
             Target::Calc(_) => (None, 0xE8EF),
             Target::Find => (None, 0xE721),
@@ -636,7 +733,7 @@ impl Launcher {
         };
         let target = h.target.clone();
         let query = self.query.trim().to_string();
-        let (all, docs) = (self.all.clone(), self.docs.clone());
+        let (all, docs, tasks) = (self.all.clone(), self.docs.clone(), self.tasks.clone());
         panel::close();
         match target {
             Target::App(i) => {
@@ -650,6 +747,10 @@ impl Launcher {
             Target::Setting(i) => {
                 count_launch(format!("set:{}", SETTINGS[i].2));
                 open(SETTINGS[i].2);
+            }
+            Target::Task(i) => {
+                count_launch(format!("task:{}", tasks[i].path));
+                open_task(&tasks[i]);
             }
             Target::Action(i) => {
                 count_launch(format!("act:{}", ACTIONS[i].2));
