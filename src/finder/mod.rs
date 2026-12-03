@@ -155,7 +155,8 @@ pub(crate) struct Win {
     path_bad: bool,
     show_hidden: bool,
     places: Vec<Place>,
-    /// Onde começam as pastas de nuvem e as unidades em `places`.
+    /// Onde começam os favoritos do usuário, as pastas de nuvem e as unidades em `places`.
+    user_from: usize,
     cloud_from: usize,
     drives_from: usize,
     zones: Vec<([f32; 4], Hit)>,
@@ -389,6 +390,8 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
         set_window_aumid(hwnd);
         apply_theme(hwnd);
         let mut all = items::favorites();
+        let user_from = all.len();
+        all.extend(items::user_favorites());
         let cloud_from = all.len();
         all.extend(items::cloud((20.0 * scale).round() as i32));
         let drives_from = all.len();
@@ -417,6 +420,7 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
             path_bad: false,
             show_hidden: false,
             places: all,
+            user_from,
             cloud_from,
             drives_from,
             zones: Vec::new(),
@@ -500,6 +504,8 @@ pub(crate) struct Geo {
 /// O que fazer depois de soltar a janela (chamadas que abrem menus ou diálogos do Windows).
 enum Cmd {
     Menu(Vec<String>, POINT, bool),
+    /// Menu do favorito do usuário `places[i]` na barra lateral.
+    PlaceMenu(usize, POINT),
     Open(PathBuf),
     Verb(&'static str, Vec<String>, bool),
     DragOut(Vec<String>),
@@ -1257,6 +1263,56 @@ impl Win {
         cmd
     }
 
+    /// Os favoritos do usuário mudaram: refaz essa parte da seção Favoritos.
+    fn refresh_favorites(&mut self) {
+        let fresh = items::user_favorites();
+        let delta = fresh.len() as isize - (self.cloud_from - self.user_from) as isize;
+        self.places.splice(self.user_from..self.cloud_from, fresh);
+        self.cloud_from = (self.cloud_from as isize + delta) as usize;
+        self.drives_from = (self.drives_from as isize + delta) as usize;
+        // Os índices de `Hit::Place` andaram.
+        self.hot = None;
+        self.pressed = None;
+        self.redraw();
+    }
+
+    /// A pasta já está na seção Favoritos (fixa ou do usuário)?
+    fn is_favorite(&self, path: &Path) -> bool {
+        self.places[..self.cloud_from].iter().any(|p| items::same_path(&p.path, path))
+    }
+
+    /// A pasta é um favorito do usuário (dá para remover)?
+    fn is_user_favorite(&self, path: &Path) -> bool {
+        self.places[self.user_from..self.cloud_from].iter().any(|p| items::same_path(&p.path, path))
+    }
+
+    /// Item do Finder no menu de contexto de `names` (vazio: a pasta aberta). Só pastas:
+    /// "Adicionar aos Favoritos" se alguma ainda não está lá; "Remover dos Favoritos" se todas
+    /// são favoritos do usuário. Devolve o texto, se adiciona, e as pastas.
+    fn favorite_action(&self, names: &[String]) -> Option<(String, bool, Vec<PathBuf>)> {
+        let paths: Vec<PathBuf> = if names.is_empty() {
+            vec![self.folder.clone()]
+        } else {
+            let mut out = Vec::new();
+            for name in names {
+                let e = self.items.iter().find(|e| &e.file == name)?;
+                if !e.dir {
+                    return None;
+                }
+                out.push(e.path(&self.folder));
+            }
+            out
+        };
+        let fresh: Vec<PathBuf> = paths.iter().filter(|p| !self.is_favorite(p)).cloned().collect();
+        if !fresh.is_empty() {
+            return Some((tr("Adicionar aos Favoritos"), true, fresh));
+        }
+        if paths.iter().all(|p| self.is_user_favorite(p)) {
+            return Some((tr("Remover dos Favoritos"), false, paths));
+        }
+        None
+    }
+
     /// Unidades mudaram (pen drive, ISO montada, DVD): refaz a seção Locais.
     fn refresh_drives(&mut self) {
         self.places.truncate(self.drives_from);
@@ -1441,13 +1497,44 @@ fn child_of(path: &Path, parent: &Path) -> Option<String> {
     rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned())
 }
 
+/// Os favoritos do usuário mudaram: atualiza a barra lateral de todas as janelas abertas.
+fn refresh_favorites_everywhere() {
+    let wins: Vec<Rc<RefCell<Win>>> = WINS.with(|w| w.borrow().values().cloned().collect());
+    for rc in wins {
+        if let Ok(mut w) = rc.try_borrow_mut() {
+            w.refresh_favorites();
+        }
+    }
+}
+
 /// Executa o que precisa da janela solta (menus, diálogos e arrastar rodam laços próprios).
 fn run(hwnd: HWND, cmd: Cmd) {
     let Some(folder) = with_win(hwnd, |w| w.folder.clone()) else { return };
     match cmd {
         Cmd::Menu(names, pt, extended) => {
-            if let shell::MenuResult::Rename = shell::show_menu(hwnd, &folder, &names, pt, extended) {
-                with_win(hwnd, |w| w.start_rename());
+            let fav = with_win(hwnd, |w| w.favorite_action(&names)).flatten();
+            match shell::show_menu(hwnd, &folder, &names, pt, extended, fav.as_ref().map(|f| f.0.as_str())) {
+                shell::MenuResult::Rename => {
+                    with_win(hwnd, |w| w.start_rename());
+                }
+                shell::MenuResult::Extra => {
+                    if let Some((_, add, paths)) = fav {
+                        if add {
+                            items::add_favorites(&paths);
+                        } else {
+                            items::remove_favorites(&paths);
+                        }
+                        refresh_favorites_everywhere();
+                    }
+                }
+                shell::MenuResult::None => {}
+            }
+        }
+        Cmd::PlaceMenu(i, pt) => {
+            let Some(path) = with_win(hwnd, |w| w.places.get(i).map(|p| p.path.clone())).flatten() else { return };
+            if shell::simple_menu(hwnd, &[tr("Remover dos Favoritos")], pt) == Some(0) {
+                items::remove_favorites(&[path]);
+                refresh_favorites_everywhere();
             }
         }
         Cmd::Open(path) => shell::open(hwnd, &path),
@@ -1693,6 +1780,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     } else {
                         let mut c = pt;
                         let _ = ScreenToClient(hwnd, &mut c);
+                        // Na barra lateral: só os favoritos do usuário têm menu.
+                        if let Some(Hit::Place(i)) = w.zone_at(c.x as f32, c.y as f32) {
+                            return (w.user_from..w.cloud_from).contains(&i).then_some(Cmd::PlaceMenu(i, pt));
+                        }
                         if (c.x as f32) < g.cx || (c.y as f32) < g.top || (c.y as f32) >= g.bottom {
                             return None;
                         }

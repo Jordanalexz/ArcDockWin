@@ -274,6 +274,80 @@ pub fn favorites() -> Vec<Place> {
     out
 }
 
+/// Pastas que o usuário salvou nos Favoritos: `%APPDATA%\ArcDockWin\favorites.txt`, um caminho
+/// por linha (linhas começando com # são ignoradas).
+fn favorites_path() -> PathBuf {
+    crate::apps::config_path().with_file_name("favorites.txt")
+}
+
+/// Caminhos salvos, na ordem do arquivo (inclusive os que agora não existem: unidade de rede
+/// desconectada, pen drive fora; voltam a aparecer quando a pasta existir de novo).
+fn saved_favorites() -> Vec<PathBuf> {
+    std::fs::read_to_string(favorites_path())
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn save_favorites(list: &[PathBuf]) {
+    let path = favorites_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = String::from("# ArcDockWin - pastas favoritas do Finder\n# Um caminho de pasta por linha. Linhas começando com # são ignoradas.\n");
+    for p in list {
+        text.push_str(&p.to_string_lossy());
+        text.push('\n');
+    }
+    if let Err(e) = std::fs::write(&path, text) {
+        crate::log::line(&format!("finder: não salvou os favoritos: {e}"));
+    }
+}
+
+/// Mesmo caminho? No Windows maiúsculas e minúsculas não contam, nem a barra no fim.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Favoritos do usuário que existem agora, com ícone de pasta e o nome dela.
+pub fn user_favorites() -> Vec<Place> {
+    saved_favorites()
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .map(|path| {
+            // Raiz de unidade não tem nome de pasta: usa o da unidade ("Backup (D:)").
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| display_name(&path))
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            Place { name, path, glyph: 0xE8B7, icon: None, eject: false }
+        })
+        .collect()
+}
+
+/// Põe as pastas no fim dos favoritos do usuário (as que já estão lá ficam onde estão).
+pub fn add_favorites(paths: &[PathBuf]) {
+    let mut list = saved_favorites();
+    for p in paths {
+        if !list.iter().any(|q| same_path(q, p)) {
+            list.push(p.clone());
+        }
+    }
+    save_favorites(&list);
+}
+
+/// Tira as pastas dos favoritos do usuário.
+pub fn remove_favorites(paths: &[PathBuf]) {
+    let mut list = saved_favorites();
+    list.retain(|q| !paths.iter().any(|p| same_path(q, p)));
+    save_favorites(&list);
+}
+
 /// Pastas de nuvem que o Explorador fixa na lateral dele (OneDrive, bibliotecas do SharePoint,
 /// Dropbox...): as entradas de `HKCU\...\Explorer\Desktop\NameSpace` com
 /// `System.IsPinnedToNameSpaceTree` = 1 e uma pasta de destino que existe. Mesmo nome e ícone
@@ -500,6 +574,12 @@ mod tests {
         assert_eq!(desc, ["Zeta", "alfa", "b2.txt", "b10.txt"]);
         let found: Vec<&str> = arrange(&items, "B1", false, Col::Name, true).into_iter().map(|i| items[i].name.as_str()).collect();
         assert_eq!(found, ["b10.txt"]);
+    }
+
+    #[test]
+    fn paths_compare_like_windows() {
+        assert!(same_path(Path::new(r"C:\Users\Ana\Projetos"), Path::new(r"c:\users\ana\projetos\")));
+        assert!(!same_path(Path::new(r"C:\Users\Ana\Projetos"), Path::new(r"C:\Users\Ana\Projetos 2")));
     }
 
     #[test]
