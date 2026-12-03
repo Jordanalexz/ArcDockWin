@@ -844,6 +844,12 @@ fn parent_pids() -> HashMap<u32, u32> {
     map
 }
 
+/// Nome do app dono do processo, como o balão do dock mostra ("Brave Browser").
+pub(crate) fn window_app_name(pid: u32) -> String {
+    let path = host_path(pid);
+    if path.is_empty() { String::new() } else { display_name(&path) }
+}
+
 fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {

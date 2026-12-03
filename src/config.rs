@@ -377,6 +377,9 @@ pub enum Module {
     Island,
     /// Histórico da área de transferência (as últimas cópias); desligado por padrão.
     Clipboard,
+    /// Nome do app em foco e os menus dele (Arquivo, Editar...), como no macOS; desligado por
+    /// padrão.
+    AppMenu,
 }
 
 /// Zona da barra: a ordem dos módulos vale dentro de cada uma.
@@ -409,7 +412,9 @@ impl Zone {
 }
 
 impl Module {
-    pub const ALL: [Module; 11] = [
+    pub const ALL: [Module; 12] = [
+        // Primeiro: com a mesma posição padrão do CPU/RAM, fica à esquerda dele.
+        Module::AppMenu,
         Module::Stats,
         Module::Clock,
         Module::Tray,
@@ -436,6 +441,7 @@ impl Module {
             Module::Power => "power",
             Module::Island => "island",
             Module::Clipboard => "clipboard",
+            Module::AppMenu => "appmenu",
         }
     }
 
@@ -453,6 +459,7 @@ impl Module {
             Module::Power => "Bateria e energia",
             Module::Island => "Dynamic Island",
             Module::Clipboard => "Histórico da área de transferência",
+            Module::AppMenu => "Menus do app",
         }
     }
 
@@ -467,6 +474,7 @@ impl Module {
             Module::Power => "Energia",
             Module::Island => "Island",
             Module::Clipboard => "Cópias",
+            Module::AppMenu => "Menus",
             m => m.label(),
         }
     }
@@ -474,7 +482,7 @@ impl Module {
     /// Zona e ordem padrão: o layout de antes dos módulos.
     fn default_slot(self) -> (Zone, u32) {
         match self {
-            Module::Stats => (Zone::Left, 0),
+            Module::Stats | Module::AppMenu => (Zone::Left, 0),
             Module::Clock => (Zone::Center, 0),
             Module::Tray => (Zone::Right, 0),
             Module::Control => (Zone::Right, 1),
@@ -515,7 +523,7 @@ pub fn modules() -> Vec<Slot> {
         .map(|(i, m)| {
             let legacy_on = match m {
                 Module::Stats => legacy,
-                Module::Claude | Module::Codex | Module::Island | Module::Clipboard => false,
+                Module::Claude | Module::Codex | Module::Island | Module::Clipboard | Module::AppMenu => false,
                 _ => true,
             };
             let (zone, order, on) = parse_slot(m, get(&format!("mod.{}", m.key())).as_deref(), legacy_on);
