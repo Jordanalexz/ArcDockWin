@@ -6,6 +6,7 @@ mod attention;
 mod colordb;
 mod config;
 mod control;
+mod gamemode;
 mod drag;
 mod bluetooth;
 mod brightness;
@@ -1210,6 +1211,7 @@ unsafe extern "system" fn on_foreground(
     _: u32,
     _: u32,
 ) {
+    gamemode::foreground_changed();
     with_docks(|d| {
         d.cover_dirty = true;
         // O que está atrás do vidro mudou: re-amostra depois que a animação do Windows acaba.
@@ -1758,6 +1760,7 @@ fn main() -> windows::core::Result<()> {
         wallpaper::apply();
         wallpaper::prewarm();
         minimize::init();
+        gamemode::start();
         winkey::config_changed();
         launcher::preload();
         autostart();

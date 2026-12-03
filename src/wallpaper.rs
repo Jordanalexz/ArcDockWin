@@ -531,7 +531,8 @@ fn run() {
             idle = covered(&list);
             paused_all = list.is_empty()
                 || idle.iter().all(|&c| c)
-                || (crate::config::wallpaper_battery_pause() && on_battery());
+                || (crate::config::wallpaper_battery_pause() && on_battery())
+                || crate::gamemode::active();
         }
         if paused_all {
             unsafe {

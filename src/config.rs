@@ -177,6 +177,16 @@ pub fn set_win_key_launcher(on: bool) {
     set_flag("win_key_launcher", on);
 }
 
+/// Modo jogo: com um jogo na frente, pausa o plano de fundo animado, os ganchos globais e
+/// baixa a prioridade do ArcDockWin.
+pub fn game_mode() -> bool {
+    flag("game_mode")
+}
+
+pub fn set_game_mode(on: bool) {
+    set_flag("game_mode", on);
+}
+
 /// Esconder o dock quando uma janela encosta nele.
 pub fn autohide() -> bool {
     flag("autohide")
