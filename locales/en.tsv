@@ -343,3 +343,41 @@ Alt+Tab no estilo Mac	Mac-style Alt+Tab
 Um ícone por app; com o Alt segurado, Q fecha e H minimiza	One icon per app; while holding Alt, Q quits and H minimizes
 Alertas no estilo Mac	Mac-style alerts
 Segure Shift para ver a caixa original	Hold Shift to see the original box
+Monitor de Atividade	Activity Monitor
+Abrir Monitor de Atividade	Open Activity Monitor
+Disco	Disk
+Nome do processo	Process Name
+Tempo de CPU	CPU Time
+Threads	Threads
+Lidos/s	Read/s
+Gravados/s	Written/s
+Total lido	Total Read
+Total gravado	Total Written
+Adaptador	Adapter
+Recebidos/s	Received/s
+Enviados/s	Sent/s
+Total recebido	Total Received
+Total enviado	Total Sent
+Encerrar processo	Quit Process
+Buscar	Search
+Nenhum resultado	No results
+Sistema	System
+Usuário	User
+Ociosa	Idle
+Processos	Processes
+Carga da CPU	CPU Load
+Memória física	Physical Memory
+Memória usada	Memory Used
+Em cache	Cached
+Confirmada	Committed
+Limite	Limit
+Pressão de memória	Memory Pressure
+Leituras/s	Reads/s
+Gravações/s	Writes/s
+Dados do disco	Disk Data
+Dados da rede	Network Data
+Uso de rede por processo exige administrador.	Per-process network usage requires administrator rights.
+Deseja encerrar “{}” (PID {})?	Quit “{}” (PID {})?
+O que não estiver salvo nesse processo será perdido.	Any unsaved work in this process will be lost.
+Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	Not allowed to quit “{}”. System processes and processes of other users can only be quit by an administrator.
+Não foi possível encerrar “{}”.	Couldn't quit “{}”.

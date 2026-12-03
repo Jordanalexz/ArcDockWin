@@ -318,3 +318,41 @@ Alt+Tab no estilo Mac	Mac 風格的 Alt+Tab
 Um ícone por app; com o Alt segurado, Q fecha e H minimiza	每個 App 一個圖示；按住 Alt 時，Q 結束、H 最小化
 Alertas no estilo Mac	Mac 風格的警示
 Segure Shift para ver a caixa original	按住 Shift 可查看原始對話方塊
+Monitor de Atividade	活動監視器
+Abrir Monitor de Atividade	開啟活動監視器
+Disco	磁碟
+Nome do processo	處理程序名稱
+Tempo de CPU	CPU 時間
+Threads	執行緒
+Lidos/s	讀取/秒
+Gravados/s	寫入/秒
+Total lido	讀取總量
+Total gravado	寫入總量
+Adaptador	介面卡
+Recebidos/s	接收/秒
+Enviados/s	傳送/秒
+Total recebido	接收總量
+Total enviado	傳送總量
+Encerrar processo	結束處理程序
+Buscar	搜尋
+Nenhum resultado	沒有結果
+Sistema	系統
+Usuário	使用者
+Ociosa	閒置
+Processos	處理程序
+Carga da CPU	CPU 負載
+Memória física	實體記憶體
+Memória usada	已使用記憶體
+Em cache	已快取
+Confirmada	已認可
+Limite	上限
+Pressão de memória	記憶體壓力
+Leituras/s	讀取次數/秒
+Gravações/s	寫入次數/秒
+Dados do disco	磁碟資料
+Dados da rede	網路資料
+Uso de rede por processo exige administrador.	每個處理程序的網路使用量需要系統管理員權限。
+Deseja encerrar “{}” (PID {})?	要結束「{}」(PID {}) 嗎？
+O que não estiver salvo nesse processo será perdido.	此處理程序中未儲存的內容將會遺失。
+Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	沒有權限結束「{}」。系統或其他使用者的處理程序只能由系統管理員結束。
+Não foi possível encerrar “{}”.	無法結束「{}」。

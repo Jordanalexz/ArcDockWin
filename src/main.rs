@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alerts;
+mod activity;
+mod activity_data;
 mod animcfg;
 mod appmenu;
 mod apps;
@@ -2071,7 +2073,7 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 use windows::Win32::Foundation::HINSTANCE;
 
 fn main() -> windows::core::Result<()> {
-    if guard::run_if_requested() || wallpaper::preview_if_requested() || finder::run_if_requested() {
+    if guard::run_if_requested() || wallpaper::preview_if_requested() || finder::run_if_requested() || activity::run_if_requested() {
         return Ok(());
     }
     i18n::initialize();

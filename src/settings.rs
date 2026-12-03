@@ -1165,7 +1165,7 @@ fn preview(
 }
 
 /// Tema escuro na barra de título e fundo Mica (Windows 11), conforme o tema do sistema.
-fn apply_theme(hwnd: HWND) {
+pub(crate) fn apply_theme(hwnd: HWND) {
     unsafe {
         let dark = BOOL::from(!crate::light_theme());
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);

@@ -810,6 +810,12 @@ impl Text {
             .unwrap_or(0.0)
     }
 
+    /// Largura de `text` em px na fonte `font` (ex.: para pôr o cursor depois do texto).
+    pub(crate) fn width(&self, text: &str, font: Font) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        self.measure(&text, font, 10_000.0, false).0
+    }
+
     /// Largura e altura do texto; com `wrap`, quebrado em linhas de até `max_w`.
     pub(crate) fn measure(&self, text: &[u16], font: Font, max_w: f32, wrap: bool) -> (f32, f32) {
         let Some(layout) = self.layout(text, font, max_w, 10_000.0) else { return (0.0, 0.0) };
