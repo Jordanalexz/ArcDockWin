@@ -200,6 +200,16 @@ pub fn set_show_downloads(on: bool) {
     set_flag("show_downloads", on);
 }
 
+/// Janelas minimizadas como miniaturas no dock, antes da Lixeira (desligado: minimizam para o
+/// ícone do app, como antes).
+pub fn dock_minimized() -> bool {
+    get("dock_minimized").is_none_or(|v| v != "0")
+}
+
+pub fn set_dock_minimized(on: bool) {
+    set_flag("dock_minimized", on);
+}
+
 /// Lixeira como último item do dock.
 pub fn show_trash() -> bool {
     get("show_trash").map_or_else(stacks, |v| v != "0")

@@ -28,6 +28,8 @@ use windows::core::w;
 
 const WM_CAPTURE: u32 = WM_APP + 1;
 const TIMER_PENDING: usize = 1;
+/// Fim do intervalo sem a animação nativa pedido por `native_off_for`.
+const TIMER_NATIVE: usize = 2;
 /// Prazo para o minimizar acontecer depois da foto (ms).
 const PENDING_MS: u32 = 2000;
 /// Duração da animação (segundos).
@@ -91,6 +93,20 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     static ANIM: RefCell<Option<Anim>> = const { RefCell::new(None) };
     static STARTING: Cell<bool> = const { Cell::new(false) };
+    /// Animação nativa desligada a pedido de outro módulo (restaurar pelo dock).
+    static NATIVE_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Desliga a animação nativa de minimizar/restaurar por `ms` (o dock anima o restaurar dele).
+pub fn native_off_for(ms: u32) {
+    if overlay().is_invalid() {
+        return;
+    }
+    disable_native();
+    NATIVE_OFF.set(true);
+    unsafe {
+        SetTimer(Some(overlay()), TIMER_NATIVE, ms, None);
+    }
 }
 
 /// Janela da animação (a barra do topo ignora os eventos dela).
@@ -236,6 +252,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 // O minimizar não veio (soltou fora do botão, Win+↓ só restaurou...).
                 let _ = KillTimer(Some(hwnd), TIMER_PENDING);
                 PENDING.with(|p| p.borrow_mut().take());
+                restore_if_idle();
+            }
+            WM_TIMER if wp.0 == TIMER_NATIVE => {
+                let _ = KillTimer(Some(hwnd), TIMER_NATIVE);
+                NATIVE_OFF.set(false);
                 restore_if_idle();
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -652,7 +673,7 @@ pub fn restore_native() {
 }
 
 fn restore_if_idle() {
-    if PENDING.with(|p| p.borrow().is_none()) && ANIM.with(|a| a.borrow().is_none()) {
+    if PENDING.with(|p| p.borrow().is_none()) && ANIM.with(|a| a.borrow().is_none()) && !NATIVE_OFF.get() {
         restore_native();
     }
 }
