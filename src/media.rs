@@ -94,23 +94,24 @@ fn read() -> windows::core::Result<Option<Media>> {
     let old = current().filter(|m| m.title == title && m.artist == artist);
     let cover = match old {
         Some(m) => m.cover,
-        None => props.Thumbnail().ok().and_then(|t| cover(&t).ok()),
+        None => props.Thumbnail().ok().and_then(|t| square(&t, COVER).ok()),
     };
     Ok(Some(Media { title, artist, playing, cover }))
 }
 
-/// Capa recortada no quadrado do centro e reduzida para COVER×COVER.
-fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> windows::core::Result<Vec<u8>> {
+/// Imagem recortada no quadrado do centro e reduzida para `side`×`side`, em BGRA
+/// pré-multiplicado (capas da mídia, ícones das notificações).
+pub fn square(r: &windows::Storage::Streams::IRandomAccessStreamReference, side: u32) -> windows::core::Result<Vec<u8>> {
     let stream = r.OpenReadAsync()?.join()?;
     let dec = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let (w, h) = (dec.PixelWidth()?.max(1), dec.PixelHeight()?.max(1));
-    let k = COVER as f32 / w.min(h) as f32;
-    let (sw, sh) = (((w as f32 * k).round() as u32).max(COVER), ((h as f32 * k).round() as u32).max(COVER));
+    let k = side as f32 / w.min(h) as f32;
+    let (sw, sh) = (((w as f32 * k).round() as u32).max(side), ((h as f32 * k).round() as u32).max(side));
     let t = BitmapTransform::new()?;
     t.SetScaledWidth(sw)?;
     t.SetScaledHeight(sh)?;
     t.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
-    t.SetBounds(BitmapBounds { X: (sw - COVER) / 2, Y: (sh - COVER) / 2, Width: COVER, Height: COVER })?;
+    t.SetBounds(BitmapBounds { X: (sw - side) / 2, Y: (sh - side) / 2, Width: side, Height: side })?;
     let px = dec
         .GetPixelDataTransformedAsync(
             BitmapPixelFormat::Bgra8,

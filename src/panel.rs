@@ -179,6 +179,10 @@ pub enum Widget {
     Bar { label: String, value: String, frac: f32, strong: bool },
     /// Galeria de miniaturas 16:9, duas por fileira, com o nome embaixo → [`Event::Click`].
     Gallery(Vec<Shot>),
+    /// Notificação em cartão (Central de Notificações): ícone do app (BGRA pré-multiplicado,
+    /// quadrado), "app" e a hora em cima, título em negrito e o texto. O "x" no canto gera
+    /// `close`; o resto do cartão, `open` (ambos [`Event::Click`]).
+    Notice { open: u32, close: u32, icon: Option<Pixmap>, app: String, time: String, title: String, body: String },
 }
 
 /// Miniatura de [`Widget::Gallery`]: imagem BGRA (sem ela, um quadro vazio com ⊘), nome e
@@ -388,7 +392,13 @@ fn localize_widgets(widgets: &mut [Widget]) {
             }
             // App names, Wi-Fi SSIDs, and filenames are user/system content, not UI labels.
             Widget::Gallery(shots) => shots.iter_mut().for_each(|shot| translate(&mut shot.label)),
-            Widget::Icons { .. } | Widget::List { .. } | Widget::Slider { .. } | Widget::Separator | Widget::Space(_) => {}
+            // Notificações trazem texto dos apps, não da interface.
+            Widget::Icons { .. }
+            | Widget::List { .. }
+            | Widget::Slider { .. }
+            | Widget::Separator
+            | Widget::Space(_)
+            | Widget::Notice { .. } => {}
         }
     }
 }
@@ -782,6 +792,19 @@ impl Text {
         unsafe { self.dwrite.CreateTextLayout(text, self.font(font), w.max(1.0), h.max(1.0)).ok() }
     }
 
+    /// Altura de `text` quebrado em linhas na largura `w`.
+    pub(crate) fn height(&self, text: &str, font: Font, w: f32) -> f32 {
+        let t: Vec<u16> = text.encode_utf16().collect();
+        self.layout(&t, font, w, 10_000.0)
+            .and_then(|l| unsafe {
+                l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).ok()?;
+                Some(m.height)
+            })
+            .unwrap_or(0.0)
+    }
+
     /// Desenha os textos direto na DIB `memdc` (`w` × `h`).
     pub(crate) fn draw(&self, memdc: HDC, w: i32, h: i32, texts: &[TextOp]) {
         unsafe {
@@ -800,6 +823,10 @@ impl Text {
                 let _ = layout.SetTextAlignment(op.align);
                 if op.wrap {
                     let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    // Texto maior que a caixa termina em "…" na última linha que cabe.
+                    if op.clip.is_none() {
+                        let _ = layout.SetTrimming(&trim, sign.as_ref());
+                    }
                 } else if op.clip.is_none() {
                     let _ = layout.SetTrimming(&trim, sign.as_ref());
                 }
@@ -1048,6 +1075,7 @@ impl Panel {
             Widget::Button { .. } => 40.0,
             Widget::Separator => 9.0,
             Widget::Banner { .. } => 52.0,
+            Widget::Notice { .. } => 74.0,
             Widget::Meter { .. } => 56.0,
             Widget::Bar { .. } => 26.0,
             Widget::Field { .. } => 40.0,
@@ -1568,6 +1596,45 @@ impl Panel {
                     let tx = left + inset + bs + 10.0 * s;
                     texts.push(mk(t, Font::Bold, [tx, by - 1.0 * s, right - inset - tx, 20.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.ink));
                     texts.push(mk(sub, Font::Small, [tx, by + 19.0 * s, right - inset - tx, 18.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.dim));
+                }
+                Widget::Notice { open, close, icon, app, time, title, body } => {
+                    let (cx, cy, cw, ch) = (left, y + 3.0 * s, right - left, wh - 6.0 * s);
+                    let r = 14.0 * s;
+                    fill(&mut pm, cx, cy, cw, ch, r, pal.card);
+                    if let Some(p) = rounded_rect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, r - 0.5) {
+                        pm.stroke_path(&p, &paint(pal.card_line), &Stroke { width: 1.0, ..Default::default() }, tf, None);
+                    }
+                    let a = 34.0 * s;
+                    let (ix, iy) = (cx + 12.0 * s, cy + (ch - a) / 2.0);
+                    match (icon, rounded_rect(ix, iy, a, a, 8.0 * s)) {
+                        (Some(img), Some(p)) => {
+                            let k = a / img.width().max(1) as f32;
+                            let ts = Transform::from_scale(k, k).post_translate(ix, iy);
+                            let pt = Paint {
+                                shader: Pattern::new(img.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, 1.0, ts),
+                                anti_alias: true,
+                                ..Default::default()
+                            };
+                            pm.fill_path(&p, &pt, FillRule::Winding, tf, None);
+                        }
+                        _ => {
+                            fill(&mut pm, ix, iy, a, a, 8.0 * s, pal.circle);
+                            texts.push(mk(&glyph(0xEA8F), Font::Icon, [ix, iy, a, a], DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink));
+                        }
+                    }
+                    // O "x" antes do cartão: a primeira zona sob o mouse ganha o clique.
+                    let d = 22.0 * s;
+                    let (bx, by) = (cx + cw - 7.0 * s - d, cy + 6.0 * s);
+                    zones.push(Zone { x: bx, y: by, w: d, h: d, radius: d / 2.0, kind: ZoneKind::Click(*close) });
+                    zones.push(Zone { x: cx, y: cy, w: cw, h: ch, radius: r, kind: ZoneKind::Click(*open) });
+                    texts.push(mk(&glyph(0xE711), Font::Small, [bx, by, d, d], DWRITE_TEXT_ALIGNMENT_CENTER, pal.dim));
+                    let tx = ix + a + 11.0 * s;
+                    let (tw, timew) = (bx - 4.0 * s - tx, 64.0 * s);
+                    let full = cx + cw - 14.0 * s - tx;
+                    texts.push(mk(app, Font::Small, [tx, cy + 8.0 * s, tw - timew, 16.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.dim));
+                    texts.push(mk(time, Font::Small, [tx + tw - timew, cy + 8.0 * s, timew, 16.0 * s], DWRITE_TEXT_ALIGNMENT_TRAILING, pal.dim));
+                    texts.push(mk(title, Font::Bold, [tx, cy + 25.0 * s, full, 18.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.ink));
+                    texts.push(mk(body, Font::Body, [tx, cy + 43.0 * s, full, 18.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.ink));
                 }
                 Widget::Meter { glyph: g, label, value, detail, frac, level } => {
                     // Cores de alerta do sistema da Apple (laranja e vermelho).

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pacote esparso: dá identidade de pacote ao arcdockwin.exe que está numa pasta comum
+     (ExternalLocation), sem instalar os arquivos dele. Com a identidade, o Windows libera
+     o acesso às notificações (userNotificationListener) para a Dynamic Island.
+     Identity Name/Publisher têm de bater com o <msix> em assets/app.manifest. -->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap3 uap10 rescap">
+  <Identity Name="ArcDockWin.Local" Publisher="CN=ArcDockWin Local" Version="0.5.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>ArcDockWin</DisplayName>
+    <PublisherDisplayName>ArcDockWin</PublisherDisplayName>
+    <Logo>Assets\logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="pt-br" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+    <uap3:Capability Name="userNotificationListener" />
+  </Capabilities>
+  <Applications>
+    <Application Id="ArcDockWin" Executable="arcdockwin.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements DisplayName="ArcDockWin" Description="ArcDockWin" BackgroundColor="transparent"
+                          Square150x150Logo="Assets\logo.png" Square44x44Logo="Assets\logo.png" AppListEntry="none" />
+    </Application>
+  </Applications>
+</Package>

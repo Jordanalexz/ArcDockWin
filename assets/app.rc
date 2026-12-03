@@ -1,2 +1,4 @@
 // Recurso 1: ícone do app (o primeiro ícone é o que o Explorer mostra).
 1 ICON "arcdockwin.ico"
+// Recurso 1 (RT_MANIFEST = 24): liga o exe ao pacote esparso de packaging/.
+1 24 "app.manifest"

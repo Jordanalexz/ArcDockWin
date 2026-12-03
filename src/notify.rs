@@ -1,0 +1,303 @@
+//! Notificações do Windows (UserNotificationListener) para a Dynamic Island. A leitura roda numa
+//! thread à parte a cada [`poll`] (a topbar chama no timer de 2 s) e espelha a central do
+//! Windows em [`all`]. A primeira leitura só anota as que já existem; depois, a mais nova que
+//! ainda não foi vista vai para [`take`] (a island a mostra como cartão) e a topbar recebe
+//! [`WM_NOTICE`] sempre que a lista muda.
+//!
+//! Só funciona com o exe registrado como pacote esparso (packaging/register.ps1): sem
+//! identidade de pacote o Windows nega o acesso sem perguntar. Com o "Não perturbe" ligado, os
+//! balões do Windows somem, mas as notificações continuam chegando à central e à island.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use windows::ApplicationModel::AppDisplayInfo;
+use windows::Foundation::Size;
+use windows::Storage::Streams::IRandomAccessStreamReference;
+use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus as Access};
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::core::{HSTRING, Interface, w};
+use windows_future::AsyncOperationCompletedHandler;
+
+/// A lista mudou (ou chegou uma nova, em [`take`]); postada para a topbar principal.
+pub const WM_NOTICE: u32 = WM_APP + 91;
+/// Lado (px) do ícone do app guardado.
+pub const ICON: u32 = 64;
+
+/// Uma notificação da central.
+#[derive(Clone)]
+pub struct Notice {
+    pub id: u32,
+    pub app: String,
+    /// Id do app (AUMID), para abri-lo com o clique.
+    pub aumid: String,
+    pub title: String,
+    pub body: String,
+    /// Quando chegou: FILETIME UTC (100 ns desde 1601).
+    pub time: i64,
+    /// Ícone do app, [`ICON`]² em BGRA pré-multiplicado.
+    pub icon: Option<Arc<Vec<u8>>>,
+}
+
+impl Notice {
+    /// Linha em negrito: o título, ou o nome do app se não houver título.
+    pub fn headline(&self) -> &str {
+        if self.title.is_empty() { &self.app } else { &self.title }
+    }
+}
+
+static READING: AtomicBool = AtomicBool::new(false);
+/// Último status visto: 0 = nenhum ainda; 1 = liberado; 2 = negado.
+static ACCESS: AtomicU8 = AtomicU8::new(0);
+/// Ids já vistos; `None` até a primeira leitura (que só semeia).
+static SEEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+/// Novas ainda não mostradas, a mais antiga primeiro.
+static PENDING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
+/// Mais que isso de uma vez (ex.: o PC acordando) não vira fila de cartões.
+const BURST: usize = 4;
+/// Espelho da central, a mais nova primeiro.
+static ALL: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+/// Ícones já decodificados, por app (o mesmo app manda várias).
+type IconCache = HashMap<String, Option<Arc<Vec<u8>>>>;
+static ICONS: Mutex<Option<IconCache>> = Mutex::new(None);
+
+/// A próxima notificação nova, na ordem em que chegaram (some depois de lida).
+pub fn take() -> Option<Notice> {
+    PENDING.lock().ok()?.pop_front()
+}
+
+/// Todas as notificações da central, a mais nova primeiro.
+pub fn all() -> Vec<Notice> {
+    ALL.lock().map(|a| a.clone()).unwrap_or_default()
+}
+
+/// Pede o acesso às notificações, uma vez por sessão. Tem de ser chamado na thread da janela:
+/// é ela que mostra a pergunta do Windows. Não bloqueia; a resposta só vai para o log (as
+/// leituras seguintes veem o status novo sozinhas).
+pub fn request_access() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ask = || -> windows::core::Result<()> {
+        let listener = UserNotificationListener::Current()?;
+        if listener.GetAccessStatus()? == Access::Allowed {
+            return Ok(());
+        }
+        let op = listener.RequestAccessAsync()?;
+        op.SetCompleted(&AsyncOperationCompletedHandler::new(|op, _| {
+            if let Some(op) = op.as_ref() {
+                let ok = op.GetResults().is_ok_and(|s| s == Access::Allowed);
+                crate::log::line(&format!("notificações: pedido {}", if ok { "aceito" } else { "recusado" }));
+            }
+            Ok(())
+        }))
+    };
+    if let Err(e) = ask() {
+        crate::log::line(&format!("notificações: pedido falhou ({e})"));
+    }
+}
+
+/// Relê em segundo plano; avisa `hwnd` com [`WM_NOTICE`] quando algo muda.
+pub fn poll(hwnd: HWND) {
+    if READING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            match read() {
+                Ok(true) => {
+                    let _ = PostMessageW(Some(HWND(hwnd as _)), WM_NOTICE, WPARAM(0), LPARAM(0));
+                }
+                Ok(false) => {}
+                // Só a primeira falha de cada tipo, para não encher o log a cada 2 s.
+                Err(e) => {
+                    static LAST: Mutex<String> = Mutex::new(String::new());
+                    let msg = e.to_string();
+                    if let Ok(mut last) = LAST.lock()
+                        && *last != msg
+                    {
+                        crate::log::line(&format!("notificações: leitura falhou ({msg})"));
+                        *last = msg;
+                    }
+                }
+            }
+            if init {
+                CoUninitialize();
+            }
+        }
+        READING.store(false, Ordering::Release);
+    });
+}
+
+/// Apaga uma notificação (`Some(id)`) ou todas (`None`), aqui e na central do Windows.
+pub fn remove(id: Option<u32>) {
+    if let Ok(mut all) = ALL.lock() {
+        match id {
+            Some(id) => all.retain(|n| n.id != id),
+            None => all.clear(),
+        }
+    }
+    std::thread::spawn(move || unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let r = UserNotificationListener::Current().and_then(|l| match id {
+            Some(id) => l.RemoveNotification(id),
+            None => l.ClearNotifications(),
+        });
+        if let Err(e) = r {
+            crate::log::line(&format!("notificações: não deu para apagar ({e})"));
+        }
+        if init {
+            CoUninitialize();
+        }
+    });
+}
+
+/// Abre (ou traz para a frente) o app que mandou a notificação.
+pub fn open(n: &Notice) {
+    if n.aumid.is_empty() {
+        return;
+    }
+    let target = HSTRING::from(format!("shell:AppsFolder\\{}", n.aumid));
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("explorer.exe"), &target, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Quando chegou, como no macOS: "agora", "há 5 min", a hora (hoje) ou o dia.
+pub fn when(time: i64) -> String {
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+    let secs = (now - time).max(0) / 10_000_000;
+    let en = crate::i18n::is_english();
+    if secs < 60 {
+        return (if en { "now" } else { "agora" }).into();
+    }
+    if secs < 3600 {
+        let m = secs / 60;
+        return if en { format!("{m}m ago") } else { format!("há {m} min") };
+    }
+    match (local(time), local(now)) {
+        (Some(t), Some(n)) if (t.wYear, t.wMonth, t.wDay) == (n.wYear, n.wMonth, n.wDay) => {
+            format!("{:02}:{:02}", t.wHour, t.wMinute)
+        }
+        (Some(t), _) if en => format!("{}/{}", t.wMonth, t.wDay),
+        (Some(t), _) => format!("{:02}/{:02}", t.wDay, t.wMonth),
+        _ => String::new(),
+    }
+}
+
+fn local(time: i64) -> Option<SYSTEMTIME> {
+    let ft = FILETIME { dwLowDateTime: time as u32, dwHighDateTime: (time >> 32) as u32 };
+    let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).ok()?;
+    }
+    Some(loc)
+}
+
+/// Lê a central; `true` se a lista mudou ou chegou uma nova (em [`PENDING`]).
+fn read() -> windows::core::Result<bool> {
+    let listener = UserNotificationListener::Current()?;
+    // O status é barato de ler: relê sempre, para pegar a liberação feita depois (no pedido ou
+    // em Configurações > Privacidade) sem reiniciar o dock. O log só anota as mudanças.
+    let ok = listener.GetAccessStatus()? == Access::Allowed;
+    let state = if ok { 1 } else { 2 };
+    if ACCESS.swap(state, Ordering::AcqRel) != state {
+        crate::log::line(&format!("notificações: acesso {}", if ok { "liberado" } else { "negado" }));
+    }
+    if !ok {
+        return Ok(false);
+    }
+    let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
+    // As já conhecidas não são relidas (o ícone e o texto não mudam).
+    let old: HashMap<u32, Notice> = all().into_iter().map(|n| (n.id, n)).collect();
+    let mut now: Vec<Notice> = Vec::new();
+    for n in list {
+        let Ok(id) = n.Id() else { continue };
+        match old.get(&id) {
+            Some(known) => now.push(known.clone()),
+            None => {
+                if let Ok(notice) = notice(&n, id) {
+                    now.push(notice);
+                }
+            }
+        }
+    }
+    now.sort_by(|a, b| b.time.cmp(&a.time));
+    let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
+
+    let mut seen = SEEN.lock().map_err(|_| windows::core::Error::empty())?;
+    let fresh: Vec<Notice> = match seen.as_ref() {
+        None => {
+            crate::log::line(&format!("notificações: {} na central", ids.len()));
+            Vec::new()
+        }
+        // Todas as que chegaram desde a última leitura, a mais antiga primeiro.
+        Some(seen) => {
+            let mut new: Vec<Notice> = now.iter().filter(|n| !seen.contains(&n.id)).take(BURST).cloned().collect();
+            new.reverse();
+            new
+        }
+    };
+    let changed = ids != old.keys().copied().collect::<HashSet<u32>>();
+    // Esquece as que saíram da central (o Windows reaproveita ids).
+    *seen = Some(ids);
+    drop(seen);
+    if let Ok(mut all) = ALL.lock() {
+        *all = now;
+    }
+    if !fresh.is_empty() {
+        for n in &fresh {
+            crate::log::line(&format!("notificações: nova de {}", n.app));
+        }
+        if let Ok(mut p) = PENDING.lock() {
+            p.extend(fresh);
+        }
+        return Ok(true);
+    }
+    Ok(changed)
+}
+
+fn notice(n: &UserNotification, id: u32) -> windows::core::Result<Notice> {
+    let info = n.AppInfo()?;
+    let display = info.DisplayInfo()?;
+    let app = display.DisplayName()?.to_string();
+    let aumid = info.AppUserModelId().map(|s| s.to_string()).unwrap_or_default();
+    let binding = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?;
+    let texts: Vec<String> = binding.GetTextElements()?.into_iter().filter_map(|t| t.Text().ok()).map(|t| t.to_string()).collect();
+    let title = texts.first().cloned().unwrap_or_default();
+    let body = texts.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+    let time = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+    let key = if aumid.is_empty() { app.clone() } else { aumid.clone() };
+    let icon = icon(&key, &display);
+    Ok(Notice { id, app, aumid, title, body, time, icon })
+}
+
+/// Ícone do app (com cache: só decodifica uma vez por app).
+fn icon(key: &str, display: &AppDisplayInfo) -> Option<Arc<Vec<u8>>> {
+    if let Some(hit) = ICONS.lock().ok()?.as_ref().and_then(|c| c.get(key).cloned()) {
+        return hit;
+    }
+    let side = ICON as f32;
+    let px = display
+        .GetLogo(Size { Width: side, Height: side })
+        .and_then(|r| r.cast::<IRandomAccessStreamReference>())
+        .and_then(|r| crate::media::square(&r, ICON))
+        .ok()
+        .map(Arc::new);
+    if let Ok(mut c) = ICONS.lock() {
+        c.get_or_insert_with(HashMap::new).insert(key.to_string(), px.clone());
+    }
+    px
+}
