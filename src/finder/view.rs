@@ -8,7 +8,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 use super::items::{self, Col};
 use super::shell::IconKey;
-use super::{BIG, CELL_H, Geo, Hit, Mode, PAD, ROW, SIDE, SMALL, Win};
+use super::{BIG, CELL_H, Geo, Hit, Mode, PAD, ROW, SIDE, SMALL, Win, tags};
 use crate::i18n::tr;
 use crate::panel::{Buffer, Font, Palette, TextOp, WHITE, paint, rgba};
 use crate::topbar::rounded_rect;
@@ -138,9 +138,18 @@ pub(crate) fn draw(w: &mut Win) {
                             let key = IconKey { path: e.path(&folder), px: (SMALL * s).round() as u32, want: e.want() };
                             icon_or_glyph(&mut pm, &mut body, w.icon(key), box_, e.dir, dim, clip);
                             let tx = x + (SMALL + 6.0) * s;
+                            let mut nw = cw - (SMALL + 6.0) * s;
+                            // Etiquetas: bolinhas logo depois do nome.
+                            let mask = tags::of(&folder, &e.file);
+                            if mask != 0 {
+                                nw -= tags::dots_width(mask, s) + 6.0 * s;
+                                let text_w = w.text.measure(&wide(&e.name), Font::Body, 10_000.0, false).0;
+                                let ring = if selected { c.sel } else if pos % 2 == 1 { c.stripe } else { c.pane };
+                                tags::draw_dots(&mut pm, tx + text_w.min(nw) + 6.0 * s, r[1] + r[3] / 2.0, mask, s, ring);
+                            }
                             // Sem recorte: o "…" do DirectWrite só vale sem ele, e as barras
                             // desenhadas depois cobrem o que passar do topo ou do rodapé.
-                            body.push(op(&e.name, Font::Body, [tx, r[1], cw - (SMALL + 6.0) * s, r[3]], LEAD, ink, None));
+                            body.push(op(&e.name, Font::Body, [tx, r[1], nw, r[3]], LEAD, ink, None));
                             continue;
                         }
                         Col::Modified => items::format_date(e.modified),
@@ -178,6 +187,21 @@ pub(crate) fn draw(w: &mut Win) {
                 let name = wide(&e.name);
                 let max_w = r[2] - 10.0 * s;
                 let ty = by + big + 7.0 * s;
+                // Com etiquetas: nome numa linha só (com "…") e as bolinhas embaixo dele.
+                let mask = tags::of(&folder, &e.file);
+                if mask != 0 {
+                    let line = 17.0 * s;
+                    let tw = w.text.measure(&name, Font::Body, 10_000.0, false).0.min(max_w);
+                    if selected {
+                        let pw = tw + 10.0 * s;
+                        fill(&mut pm, [r[0] + (r[2] - pw) / 2.0, ty - 1.0 * s, pw, line + 3.0 * s], 5.0 * s, c.sel);
+                    }
+                    let ink = if selected { c.sel_text } else { pal.ink };
+                    body.push(op(&e.name, Font::Body, [r[0] + 5.0 * s, ty, max_w, line + 1.0 * s], CENTER, ink, None));
+                    let dw = tags::dots_width(mask, s);
+                    tags::draw_dots(&mut pm, r[0] + (r[2] - dw) / 2.0, ty + line + 8.0 * s, mask, s, c.pane);
+                    continue;
+                }
                 let (tw, full) = w.text.measure(&name, Font::Body, max_w, true);
                 let line = 17.0 * s;
                 // Caixa com a altura inteira (o texto fica no topo) e corte depois da 2ª linha.
@@ -215,7 +239,7 @@ pub(crate) fn draw(w: &mut Win) {
         Some(err.clone())
     } else if n == 0 && w.loading {
         Some(tr("Carregando…"))
-    } else if n == 0 && !w.search.is_empty() {
+    } else if n == 0 && (!w.search.is_empty() || w.tag_filter.is_some()) {
         Some(tr("Nenhum resultado"))
     } else if n == 0 {
         Some(tr("Pasta vazia"))
@@ -342,10 +366,15 @@ pub(crate) fn draw(w: &mut Win) {
     if let Some(free) = w.free {
         status.push_str(&format!(", {} {}", items::format_size(free), tr("disponíveis")));
     }
+    // Erro ao etiquetar: aparece no lugar da contagem por alguns segundos.
+    let (status, status_ink) = match tags::notice(w.hwnd) {
+        Some(t) => (t, if light { [0.8, 0.16, 0.1, 1.0] } else { [1.0, 0.47, 0.42, 1.0] }),
+        None => (status, pal.dim),
+    };
     let fh = g.foot - g.bottom;
     let status_w = (w.text.measure(&wide(&status), Font::Small, 10_000.0, false).0 + 2.0 * s).min(g.cw * 0.4);
     let status_x = g.w - 14.0 * s - status_w;
-    texts.push(op(&status, Font::Small, [status_x, g.bottom, status_w, fh], TRAIL, pal.dim, None));
+    texts.push(op(&status, Font::Small, [status_x, g.bottom, status_w, fh], TRAIL, status_ink, None));
 
     // Caminho: só texto até ser clicado; editando, vira campo com borda (vermelha se não existir).
     let ph = (fh - 6.0 * s).max(10.0 * s);
@@ -489,6 +518,14 @@ pub(crate) fn draw(w: &mut Win) {
         place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, p.icon.as_ref(), Hit::Place(i), p.eject.then_some(Hit::Eject(i)), p.path == w.folder);
     }
     place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, None, Hit::Trash, None, false);
+    // Etiquetas: clicar numa cor filtra a pasta aberta por ela (de novo, tira o filtro).
+    y += 8.0 * s;
+    section(&mut texts, &mut y, "Etiquetas");
+    for (i, (_, name, _)) in tags::COLORS.iter().enumerate() {
+        let dot = tags::dot_pixmap(i, (12.0 * s).round() as u32);
+        let hit = Hit::Tag(i as u8);
+        place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr(name), 0, dot.as_ref(), hit, None, w.tag_filter == Some(i as u8));
+    }
 
     // ---- Modo escolher: faixa de baixo com o nome do arquivo (Salvar), Cancelar e OK ----
     if let Some(p) = &w.pick {
@@ -661,7 +698,7 @@ fn line(pm: &mut PixmapMut, x: f32, y: f32, w: f32, c: [u8; 4]) {
 }
 
 /// ×, − e + dos botões da janela (aparecem com o mouse em cima).
-fn symbol(pm: &mut PixmapMut, i: usize, cx: f32, cy: f32, s: f32) {
+pub(super) fn symbol(pm: &mut PixmapMut, i: usize, cx: f32, cy: f32, s: f32) {
     let k = 3.2 * s;
     let mut pb = PathBuilder::new();
     match i {

@@ -390,3 +390,44 @@ Abrir pastas em abas	Open folders in tabs
 Pastas abertas de fora viram aba na janela do Finder	Folders opened from elsewhere become a tab in the Finder window
 Abrir com {app}	Open with {app}
 Arquivo na nuvem, ainda não baixado: abra para baixar.	Cloud file, not downloaded yet: open it to download.
+O item não existe mais.	This item no longer exists.
+Item na nuvem ainda não baixado: não dá para etiquetar.	Cloud item not downloaded yet: it can't be tagged.
+Este disco não aceita etiquetas (só NTFS).	This drive doesn't support tags (NTFS only).
+Vermelho	Red
+Laranja	Orange
+Amarelo	Yellow
+Verde	Green
+Azul	Blue
+Roxo	Purple
+Cinza	Gray
+Etiquetas	Tags
+Obter Informações	Get Info
+Informações de {name}	{name} Info
+Nome e extensão	Name & Extension
+Abrir com	Open with
+Prévia	Preview
+Mais informações	More Info
+Não foi possível mudar o atributo:	Couldn't change the attribute:
+Calculando…	Calculating…
+Modificado:	Modified:
+Tipo:	Kind:
+Capacidade:	Capacity:
+Disponível:	Available:
+Tamanho:	Size:
+Onde:	Where:
+Criado:	Created:
+Último acesso:	Last opened:
+Somente leitura	Read-only
+Oculto	Hidden
+Nenhum app padrão	No default app
+Alterar…	Change…
+Propriedades do Windows…	Windows Properties…
+Dimensões:	Dimensions:
+Duração:	Duration:
+Título:	Title:
+Autor:	Author:
+Artista:	Artist:
+Álbum:	Album:
+Páginas:	Pages:
+Câmera:	Camera:
+Data da foto:	Date taken:

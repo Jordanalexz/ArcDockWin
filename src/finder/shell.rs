@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -22,10 +22,11 @@ use windows::Win32::UI::Shell::{
     SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuItemCount, HMENU, InsertMenuItemW, MENUITEMINFOW, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_ID, MIIM_STRING, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
-use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR};
+use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
 /// Pasta como objeto do Shell e o PIDL absoluto dela (para o aviso de mudanças).
 struct Folder {
@@ -129,14 +130,22 @@ pub fn menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 pub enum MenuResult {
     None,
     Rename,
-    /// O item `i` do Finder posto no topo do menu (`extra`).
+    /// Um item do Finder posto no topo do menu: o índice conta os itens de `top` na ordem,
+    /// entrando nos submenus.
     Extra(usize),
 }
 
-/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha. `extra`: itens do
-/// próprio Finder no topo ("Abrir em nova aba", "Adicionar aos Favoritos"), separados dos do
-/// Windows.
-pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool, extra: &[String]) -> MenuResult {
+/// Item do próprio Finder no topo do menu de contexto, antes dos do Windows.
+pub enum Top {
+    Item(String),
+    /// Submenu: texto e itens (texto e, opcional, um bitmap ao lado).
+    Sub(String, Vec<(String, Option<HBITMAP>)>),
+}
+
+/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha. `top`: itens do
+/// próprio Finder ("Abrir em nova aba", "Obter Informações", "Etiquetas", "Adicionar aos
+/// Favoritos"), separados dos do Windows.
+pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool, top: &[Top]) -> MenuResult {
     let Some(cm) = context_menu(hwnd, path, names) else { return MenuResult::None };
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
@@ -147,21 +156,16 @@ pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended:
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
-        for (i, text) in extra.iter().enumerate() {
-            let _ = AppendMenuW(menu, MF_STRING, EXTRA as usize + i, &HSTRING::from(text.as_str()));
-        }
-        if !extra.is_empty() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let at = if extra.is_empty() { 0 } else { extra.len() as u32 + 1 };
+        let extras = add_top(menu, top, EXTRA);
+        let at = GetMenuItemCount(Some(menu)).max(0) as u32;
         let mut result = MenuResult::None;
         if cm.QueryContextMenu(menu, at, FIRST, LAST, flags).is_ok() {
             OPEN_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as u32;
             OPEN_MENU.with(|m| *m.borrow_mut() = None);
-            if cmd >= EXTRA {
+            if (EXTRA..EXTRA + extras as u32).contains(&cmd) {
                 result = MenuResult::Extra((cmd - EXTRA) as usize);
-            } else if cmd >= FIRST {
+            } else if cmd >= FIRST && cmd <= LAST {
                 let id = (cmd - FIRST) as usize;
                 if verb(&cm, id).as_deref() == Some("rename") {
                     result = MenuResult::Rename;
@@ -173,6 +177,47 @@ pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended:
         let _ = DestroyMenu(menu);
         result
     }
+}
+
+/// Põe os itens do Finder no topo de `menu`, com ids a partir de `first`, e um separador
+/// depois. Devolve quantos ids usou.
+unsafe fn add_top(menu: HMENU, top: &[Top], first: u32) -> usize {
+    let mut next = 0usize;
+    unsafe {
+        for t in top {
+            match t {
+                Top::Item(text) => {
+                    let _ = AppendMenuW(menu, MF_STRING, first as usize + next, &HSTRING::from(text.as_str()));
+                    next += 1;
+                }
+                Top::Sub(text, items) => {
+                    let Ok(sub) = CreatePopupMenu() else { continue };
+                    for (i, (label, bmp)) in items.iter().enumerate() {
+                        let mut wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                        let mut mi = MENUITEMINFOW {
+                            cbSize: size_of::<MENUITEMINFOW>() as u32,
+                            fMask: MIIM_ID | MIIM_STRING,
+                            wID: first + next as u32,
+                            dwTypeData: PWSTR(wide.as_mut_ptr()),
+                            ..Default::default()
+                        };
+                        if let Some(b) = bmp {
+                            mi.fMask |= MIIM_BITMAP;
+                            mi.hbmpItem = *b;
+                        }
+                        let _ = InsertMenuItemW(sub, i as u32, true, &mi);
+                        next += 1;
+                    }
+                    // O submenu é destruído junto com o menu.
+                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(text.as_str()));
+                }
+            }
+        }
+        if !top.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+    }
+    next
 }
 
 /// Menu só com itens do Finder em `pt` (tela). Devolve o índice escolhido.

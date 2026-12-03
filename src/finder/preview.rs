@@ -529,11 +529,17 @@ impl Preview {
     }
 }
 
+/// Programa ou atalho: se abre sozinho, sem app padrão.
+pub(super) fn is_program(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["exe", "lnk", "bat", "cmd", "com", "msi", "url", "appref-ms"].contains(&ext.as_str())
+}
+
 /// Programa que abre o tipo ("Fotos", "Microsoft Edge"), para o botão.
-fn default_app(path: &Path) -> Option<String> {
+pub(super) fn default_app(path: &Path) -> Option<String> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     // Programas e atalhos se abrem sozinhos: o botão fica só "Abrir".
-    if ["exe", "lnk", "bat", "cmd", "com", "msi", "url", "appref-ms"].contains(&ext.as_str()) {
+    if is_program(path) {
         return None;
     }
     assoc(ASSOCF(0), ASSOCSTR_FRIENDLYAPPNAME, &format!(".{ext}"), PCWSTR::null())
