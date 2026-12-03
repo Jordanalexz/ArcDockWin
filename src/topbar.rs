@@ -129,6 +129,9 @@ thread_local! {
     static KEYBOARD_SEEN: Cell<(isize, usize)> = const { Cell::new((0, 0)) };
     /// Bateria mostrada no módulo de energia (None: sem bateria), igual em todas as barras.
     static BATTERY: Cell<Option<status::Battery>> = const { Cell::new(None) };
+    /// Menus do app: telas já preenchidas com o app da frente e a barra já desenhada com eles.
+    static APP_MENU_SEEDED: Cell<bool> = const { Cell::new(false) };
+    static APP_MENU_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A barra existe (foi criada e não foi desligada nas Configurações).
@@ -627,7 +630,7 @@ impl Bar {
             },
             // Nome do app em negrito e os títulos dos menus, cada um clicável.
             Module::AppMenu => {
-                if let Some((name, titles)) = crate::appmenu::bar_titles() {
+                if let Some((name, titles)) = crate::appmenu::bar_titles(self.hmon) {
                     let mut x = 0.0;
                     let entries = std::iter::once((Kind::AppName, name, &self.bold_fmt))
                         .chain(titles.into_iter().enumerate().map(|(i, t)| (Kind::AppMenu(i), t, &self.text_fmt)));
@@ -1406,7 +1409,7 @@ fn open_app_menu(hwnd: HWND, kind: Kind) {
     let mut kind = kind;
     loop {
         let Some(which) = to_which(kind) else { break };
-        let Some((anchor, zones)) = with_bar(hwnd, |b| {
+        let Some((anchor, zones, hmon)) = with_bar(hwnd, |b| {
             let it = b.items.iter().find(|i| i.kind == kind)?;
             let anchor = POINT { x: b.rect.left + it.l.round() as i32, y: b.rect.bottom };
             let zones = b
@@ -1424,12 +1427,12 @@ fn open_app_menu(hwnd: HWND, kind: Kind) {
                 .collect();
             b.menu_open = Some(kind);
             b.redraw();
-            Some((anchor, zones))
+            Some((anchor, zones, b.hmon))
         })
         .flatten() else {
             break;
         };
-        let next = crate::appmenu::open(hwnd, which, anchor, zones);
+        let next = crate::appmenu::open(hwnd, hmon, which, anchor, zones);
         with_bar(hwnd, |b| {
             b.menu_open = None;
             b.hot = None;
@@ -1445,7 +1448,14 @@ fn open_app_menu(hwnd: HWND, kind: Kind) {
 
 /// O app em foco mudou: relê o nome e os menus e refaz as barras se algo mudou.
 fn update_app_menu(fg: HWND) {
-    if config::module_on(Module::AppMenu) && crate::appmenu::foreground_changed(fg) {
+    if !config::module_on(Module::AppMenu) {
+        return;
+    }
+    // Primeira vez: cada tela com o app da frente dela.
+    if !APP_MENU_SEEDED.replace(true) {
+        crate::appmenu::seed();
+    }
+    if crate::appmenu::foreground_changed(fg) || !APP_MENU_DRAWN.replace(true) {
         for_bars(|b| {
             b.relayout();
             b.redraw();
