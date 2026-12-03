@@ -42,6 +42,7 @@ mod stacks;
 mod status;
 mod taskbar;
 mod teams;
+mod terminal;
 mod tint;
 mod tooltip;
 mod topbar;
@@ -2127,6 +2128,10 @@ fn main() -> windows::core::Result<()> {
         finder::explorer::config_changed();
         hotcorners::config_changed();
         finder::dialogs::config_changed();
+        // Regrava o perfil do Terminal (o caminho do PowerShell pode ter mudado).
+        if config::terminal_profile() {
+            std::thread::spawn(terminal::apply);
+        }
         launcher::preload();
         autostart();
         update::start(main_hwnd);
