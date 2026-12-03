@@ -65,7 +65,9 @@ pub fn ordered(candidates: &[HWND], just: Option<HWND>) -> Vec<HWND> {
     let iconic: Vec<HWND> = candidates
         .iter()
         .copied()
-        .filter(|&h| Some(h) != restoring && (Some(h) == just || unsafe { IsIconic(h) }.as_bool()))
+        // As escondidas pelo Win+D não entram (seriam todas as janelas de uma vez).
+        .filter(|&h| Some(h) != restoring && !crate::desktop::hidden(h))
+        .filter(|&h| Some(h) == just || unsafe { IsIconic(h) }.as_bool())
         .collect();
     ORDER.with_borrow_mut(|o| {
         o.retain(|&k| unsafe { IsWindow(Some(hwnd(k))) }.as_bool());

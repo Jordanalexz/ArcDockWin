@@ -971,6 +971,10 @@ pub fn open_quick_link() {
 /// Botão da área de trabalho na barra do topo: o mesmo Win+D do Windows (minimiza tudo;
 /// de novo, traz as janelas de volta).
 pub fn show_desktop() {
+    if crate::config::own_win_d() {
+        crate::desktop::request();
+        return;
+    }
     send_keys(&[VK_LWIN, VK_D]);
 }
 

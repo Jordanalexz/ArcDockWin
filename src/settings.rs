@@ -85,6 +85,7 @@ enum Opt {
     WinKey,
     GameMode,
     FinderFolders,
+    OwnWinD,
     AutoUpdate,
 }
 
@@ -332,6 +333,10 @@ fn toggle(o: Opt) {
             config::set_finder_folders(!config::finder_folders());
             crate::finder::explorer::config_changed();
         }
+        Opt::OwnWinD => {
+            config::set_own_win_d(!config::own_win_d());
+            crate::winkey::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -542,6 +547,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Abrir pastas no Finder",
                     "Win+E e as janelas do Explorador; com Shift, fica o Explorador",
                     config::finder_folders(),
+                ),
+                Row::ToggleSub(
+                    Opt::OwnWinD,
+                    "Win+D do ArcDockWin",
+                    "Minimiza as janelas sem animação; de novo, traz de volta",
+                    config::own_win_d(),
                 ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),

@@ -6,6 +6,7 @@ mod apps;
 mod attention;
 mod colordb;
 mod config;
+mod desktop;
 mod control;
 mod deskclick;
 mod gamemode;
@@ -1428,6 +1429,9 @@ unsafe extern "system" fn on_minimize_change(
         return;
     }
     let start = event == EVENT_SYSTEM_MINIMIZESTART;
+    if !start {
+        desktop::forget(hwnd);
+    }
     minidock::on_event(start, hwnd);
     with_docks(|d| {
         if d.sync_minis(start.then_some(hwnd)) {
@@ -1628,6 +1632,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LAUNCHER => {
                 launcher::toggle();
+                LRESULT(0)
+            }
+            desktop::WM_DESKTOP => {
+                desktop::toggle();
                 LRESULT(0)
             }
             update::WM_UPDATE => {
