@@ -19,7 +19,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, ShellExecuteW,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -385,7 +386,7 @@ pub fn icons_path() -> PathBuf {
 }
 
 fn icon_override(source: &str) -> Option<String> {
-    let key = if source == START { "start".to_string() } else { exe_key(source) };
+    let key = icon_key(source);
     std::fs::read_to_string(icons_path())
         .ok()?
         .lines()
@@ -393,6 +394,122 @@ fn icon_override(source: &str) -> Option<String> {
         .find(|(k, _)| k.trim().eq_ignore_ascii_case(&key))
         .map(|(_, v)| v.trim().to_string())
         .filter(|p| Path::new(p).exists())
+}
+
+/// Chave do app no `icons.txt` (o nome do .exe, ou "start" para o botão Iniciar).
+fn icon_key(source: &str) -> String {
+    if source == START { "start".to_string() } else { exe_key(source) }
+}
+
+/// O app tem um ícone trocado (pelo menu ou pelo IconesTahoe)?
+pub fn has_icon_override(source: &str) -> bool {
+    icon_override(source).is_some()
+}
+
+/// Pasta onde ficam as cópias dos ícones escolhidos pelo menu "Trocar ícone…".
+fn custom_icons_dir() -> PathBuf {
+    config_path().with_file_name("icons")
+}
+
+/// Grava (ou apaga, com `value = None`) a linha do app no `icons.txt`, mantendo as outras.
+fn write_icon_line(key: &str, value: Option<&str>) -> std::io::Result<()> {
+    let path = icons_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| !l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)))
+        .map(str::to_string)
+        .collect();
+    if let Some(v) = value {
+        lines.push(format!("{key}={v}"));
+    }
+    let mut text = lines.join("\r\n");
+    if !text.is_empty() {
+        text.push_str("\r\n");
+    }
+    // Grava num temporário e troca, para o dock nunca ler o arquivo pela metade.
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// "Trocar ícone…": o usuário escolhe uma imagem, um .ico ou um programa; o arquivo é copiado
+/// para `%APPDATA%\ArcDockWin\icons` e entra no `icons.txt`. O dock percebe a mudança do arquivo
+/// e recarrega os ícones sozinho.
+pub fn pick_icon(owner: HWND, source: &str) {
+    let Some(chosen) = (unsafe { open_icon_dialog(owner) }) else { return };
+    let key = icon_key(source);
+    let ext = Path::new(&chosen)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    // Programas e atalhos ficam onde estão (o ícone sai deles); imagens e .ico são copiados,
+    // para o ícone continuar valendo se o arquivo original for movido ou apagado.
+    let target = if matches!(ext.as_str(), "exe" | "dll" | "lnk") {
+        chosen
+    } else {
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect();
+        let dir = custom_icons_dir();
+        let dest = dir.join(format!("{safe}.{ext}"));
+        if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(&chosen, &dest).is_err() {
+            crate::log::line(&format!("trocar ícone: falha ao copiar {chosen}"));
+            return;
+        }
+        dest.to_string_lossy().into_owned()
+    };
+    if let Err(e) = write_icon_line(&key, Some(&target)) {
+        crate::log::line(&format!("trocar ícone: falha ao gravar icons.txt: {e}"));
+    }
+}
+
+/// "Restaurar ícone original": tira o app do `icons.txt` e apaga a cópia feita pelo menu.
+pub fn reset_icon(source: &str) {
+    let key = icon_key(source);
+    if let Some(path) = icon_override(source)
+        && Path::new(&path).starts_with(custom_icons_dir())
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Err(e) = write_icon_line(&key, None) {
+        crate::log::line(&format!("restaurar ícone: falha ao gravar icons.txt: {e}"));
+    }
+}
+
+/// Janela "Abrir" do Windows filtrada para imagens e ícones; devolve o caminho escolhido.
+unsafe fn open_icon_dialog(owner: HWND) -> Option<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Pictures, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog,
+        KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let images = HSTRING::from(crate::i18n::tr("Imagens e ícones"));
+        let programs = HSTRING::from(crate::i18n::tr("Programas"));
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.gif;*.webp") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(programs.as_ptr()), pszSpec: w!("*.exe;*.dll;*.lnk") },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let title = HSTRING::from(crate::i18n::tr("Escolha o novo ícone"));
+        let _ = dialog.SetTitle(&title);
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        if let Ok(pics) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) {
+            let _ = dialog.SetFolder(&pics);
+        }
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path
+    }
 }
 
 /// Recarrega os ícones de todos os apps (o arquivo de ícones trocados mudou).
@@ -408,12 +525,19 @@ pub fn load_icon(source: &str, size: i32) -> Option<Pixmap> {
     if source == START && path.is_none() {
         return start_icon(size as u32);
     }
+    // Uma imagem (PNG, JPG…) escolhida como ícone vale pelo conteúdo, não pelo ícone do tipo
+    // de arquivo: aí se pede a miniatura em vez do ícone.
+    let is_image = path.as_deref().is_some_and(|p| {
+        let ext = Path::new(p).extension().map(|e| e.to_string_lossy().to_lowercase());
+        matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"))
+    });
+    let flags = if is_image { SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
     let source = path.unwrap_or_else(|| source.to_string());
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(source), None).ok()?;
         let hbmp = factory
-            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY)
+            .GetImage(SIZE { cx: size, cy: size }, flags)
             .ok()?;
         let pixmap = hbitmap_to_pixmap(hbmp);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
