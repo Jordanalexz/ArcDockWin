@@ -33,6 +33,7 @@ use windows::core::{BOOL, HSTRING, w};
 
 use crate::animcfg::{self, Effect};
 use crate::config::{self, Module, Slot, Zone as BarZone};
+use crate::hotcorners::{self, Action as HotAction, Corner};
 use crate::i18n::tr;
 use crate::panel::{self, Buffer, Font, Palette, Text, TextOp, WHITE, paint, rgba};
 use crate::topbar::rounded_rect;
@@ -98,6 +99,8 @@ enum Act {
     Update,
     /// Traz de novo os fixados da barra de tarefas do Windows.
     ImportPins,
+    /// Menu com a ação do canto ativo.
+    Corner(Corner),
     /// Módulo da barra do topo: liga/desliga, zona, sobe (-1) ou desce (+1).
     ModOn(Module),
     ModZone(Module, BarZone),
@@ -116,6 +119,8 @@ enum Row {
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
     Button(&'static str, &'static str, Act),
+    /// Escolha numa lista (abre um menu): texto, valor atual e o que faz.
+    Choice(&'static str, &'static str, Act),
     /// Atualizações: texto, valor (já traduzidos) e se dá para clicar.
     Update(String, String, bool),
     /// Módulo da barra; pode subir / descer dentro da zona.
@@ -352,8 +357,31 @@ fn run(act: Act) {
             crate::apps::import_taskbar_pins();
             crate::reload_pins();
         }
+        Act::Corner(c) => corner_menu(c),
         Act::Slider(..) => {}
     }
+}
+
+/// Menu com as ações de um canto ativo, no ponteiro.
+fn corner_menu(corner: Corner) {
+    let current = hotcorners::action(corner);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, a) in HotAction::ALL.into_iter().enumerate() {
+            let flags = if a == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(tr(a.label())));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let owner = hwnd();
+        let _ = SetForegroundWindow(owner);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        if let Some(&a) = picked.checked_sub(1).and_then(|i| HotAction::ALL.get(i)) {
+            hotcorners::set_action(corner, a);
+        }
+    }
+    with_win(|w| w.redraw());
 }
 
 /// Número com vírgula em pt-BR.
@@ -485,6 +513,8 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),
+            Block::Label("Cantos ativos"),
+            Block::Card(Corner::ALL.into_iter().map(|c| Row::Choice(c.label(), hotcorners::action(c).label(), Act::Corner(c))).collect()),
             Block::Label("Sobre"),
             Block::Card(vec![
                 Row::Info("ArcDockWin", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),
@@ -669,6 +699,12 @@ impl Win {
                         zones.push(Zone { r: whole, radius: 8.0 * s, act: *act });
                         text(&tr(t), Font::Body, label, lead, pal.ink);
                         text(&tr(b), Font::Body, [lx, ry, rx - lx, rh], trail, rgba(pal.accent));
+                    }
+                    Row::Choice(t, v, act) => {
+                        zones.push(Zone { r: whole, radius: 8.0 * s, act: *act });
+                        text(&tr(t), Font::Body, label, lead, pal.ink);
+                        text(&glyph(0xE70D), Font::Icon, [rx - 14.0 * s, ry, 14.0 * s, rh], center, pal.dim);
+                        text(&tr(v), Font::Body, [lx, ry, rx - lx - 22.0 * s, rh], trail, pal.dim);
                     }
                     Row::Info(t, v) => {
                         text(t, Font::Bold, label, lead, pal.ink);

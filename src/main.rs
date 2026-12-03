@@ -16,6 +16,7 @@ mod brightness;
 mod calendar;
 mod usage;
 mod glass;
+mod hotcorners;
 mod guard;
 mod i18n;
 mod island;
@@ -1791,6 +1792,7 @@ fn main() -> windows::core::Result<()> {
         gamemode::start();
         winkey::config_changed();
         finder::explorer::config_changed();
+        hotcorners::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);

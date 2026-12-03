@@ -1098,6 +1098,15 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
     })
 }
 
+/// Abre (ou fecha) a Central de Controle, como o clique no ícone dela na barra. Sem a barra
+/// ou sem o ícone, o painel abre preso a `fallback` (retângulo de tela).
+pub fn open_control_center(fallback: RECT) {
+    let rect = with_bar(MAIN.get(), |b| b.item_rect(Kind::Control)).flatten().unwrap_or(fallback);
+    if let Some((key, make)) = panel_for(Kind::Control) {
+        panel::toggle(key, rect, make);
+    }
+}
+
 /// Janela da barra principal (destino das mensagens de trabalho feito em outra thread).
 pub fn hwnd() -> HWND {
     MAIN.get()

@@ -38,6 +38,15 @@ fn set(key: &str, value: String) {
     let _ = std::fs::write(p, lines.join("\n") + "\n");
 }
 
+/// Ação de um canto ativo (`hotcorners.rs`); vazio = nada.
+pub fn corner_action(corner: &str) -> String {
+    get(&format!("corner_{corner}")).unwrap_or_default()
+}
+
+pub fn set_corner_action(corner: &str, action: &str) {
+    set(&format!("corner_{corner}"), action.to_string());
+}
+
 fn flag(key: &str) -> bool {
     get(key).is_none_or(|v| v != "0")
 }
