@@ -770,9 +770,9 @@ impl Bar {
         let ink = if light { [0.0, 0.0, 0.0, 0.88] } else { [1.0, 1.0, 1.0, 0.95] };
         // Sobre o app: fundo sólido na cor dele. Área de trabalho: transparente
         // (alfa 1 para continuar recebendo cliques).
-        // Liquid Glass (só sobre a área de trabalho; sobre um app a barra continua emendando nele):
-        // véu translúcido no lugar do vidro "cru" e brilho desenhado em `liquid_sheen`.
-        let liquid = app.is_none() && config::liquid_glass();
+        // Liquid Glass: sobre a área de trabalho, véu translúcido no lugar do vidro "cru"; sobre um
+        // app, a barra continua na cor dele. Nos dois casos ganha o brilho de `liquid_sheen`.
+        let liquid = config::liquid_glass();
         let tint = match app {
             Some([r, g, b]) => [r, g, b, 255],
             None if liquid && light => [255, 255, 255, 46],
