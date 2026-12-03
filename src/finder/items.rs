@@ -231,6 +231,8 @@ pub struct Place {
     pub path: PathBuf,
     /// Glifo da Segoe Fluent Icons.
     pub glyph: u16,
+    /// Ícone do Windows no lugar do glifo (pastas de nuvem: o mesmo da lateral do Explorador).
+    pub icon: Option<tiny_skia::Pixmap>,
 }
 
 fn known(id: &GUID) -> Option<PathBuf> {
@@ -260,14 +262,94 @@ pub fn favorites() -> Vec<Place> {
     let mut out = Vec::new();
     if let Some(home) = known(&FOLDERID_Profile) {
         let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        out.push(Place { name, path: home, glyph: 0xE80F });
+        out.push(Place { name, path: home, glyph: 0xE80F, icon: None });
     }
     for (id, name, glyph) in list {
         if let Some(path) = known(id).filter(|p| p.is_dir()) {
-            out.push(Place { name: tr(name), path, glyph });
+            out.push(Place { name: tr(name), path, glyph, icon: None });
         }
     }
     out
+}
+
+/// Pastas de nuvem que o Explorador fixa na lateral dele (OneDrive, bibliotecas do SharePoint,
+/// Dropbox...): as entradas de `HKCU\...\Explorer\Desktop\NameSpace` com
+/// `System.IsPinnedToNameSpaceTree` = 1 e uma pasta de destino que existe. Mesmo nome e ícone
+/// do Explorador, na ordem dele (SortOrderIndex, depois o nome). `icon_px`: lado do ícone.
+pub fn cloud(icon_px: i32) -> Vec<Place> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+        RegOpenKeyExW,
+    };
+    use windows::core::PWSTR;
+    const NAMESPACE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
+    let text = |key: &str, value: Option<&str>| -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        let name = value.map(HSTRING::from);
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key),
+                name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                Some(&mut size),
+            )
+        };
+        ok.is_ok().then(|| from_wide(&buf[..(size as usize / 2).min(buf.len())])).filter(|s| !s.is_empty())
+    };
+    let dword = |key: &str, value: &str| -> Option<u32> {
+        let mut v = 0u32;
+        let mut size = 4u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key),
+                &HSTRING::from(value),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut v as *mut u32 as *mut c_void),
+                Some(&mut size),
+            )
+        };
+        ok.is_ok().then_some(v)
+    };
+    let mut ids = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(NAMESPACE), None, KEY_READ, &mut key).is_ok() {
+            for i in 0.. {
+                let mut name = [0u16; 128];
+                let mut len = name.len() as u32;
+                if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                    break;
+                }
+                ids.push(String::from_utf16_lossy(&name[..len as usize]));
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    let mut list: Vec<(u32, Place)> = ids
+        .iter()
+        .filter_map(|id| {
+            let class = format!(r"Software\Classes\CLSID\{id}");
+            if dword(&class, "System.IsPinnedToNameSpaceTree") != Some(1) {
+                return None;
+            }
+            let path = PathBuf::from(text(&format!(r"{class}\Instance\InitPropertyBag"), Some("TargetFolderPath"))?);
+            if !path.is_dir() {
+                return None;
+            }
+            let name = text(&class, None).unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            let order = dword(&class, "SortOrderIndex").unwrap_or(u32::MAX);
+            let icon = crate::apps::load_icon(&path.to_string_lossy(), icon_px);
+            Some((order, Place { name, path, glyph: 0xE753, icon }))
+        })
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+    list.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Unidades com mídia: "Disco Local (C:)", pen drives, rede.
@@ -304,7 +386,7 @@ pub fn drives() -> Vec<Place> {
             DRIVE_CDROM => 0xE958,
             _ => 0xEDA2,
         };
-        out.push(Place { name, path: PathBuf::from(root), glyph });
+        out.push(Place { name, path: PathBuf::from(root), glyph, icon: None });
     }
     out
 }

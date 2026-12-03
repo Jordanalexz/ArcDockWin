@@ -144,6 +144,8 @@ pub(crate) struct Win {
     search_focus: bool,
     show_hidden: bool,
     places: Vec<Place>,
+    /// Onde começam as pastas de nuvem e as unidades em `places`.
+    cloud_from: usize,
     drives_from: usize,
     zones: Vec<([f32; 4], Hit)>,
     hot: Option<Hit>,
@@ -375,9 +377,10 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
         };
         set_window_aumid(hwnd);
         apply_theme(hwnd);
-        let places = items::favorites();
-        let drives_from = places.len();
-        let mut all = places;
+        let mut all = items::favorites();
+        let cloud_from = all.len();
+        all.extend(items::cloud((20.0 * scale).round() as i32));
+        let drives_from = all.len();
         all.extend(items::drives());
         let win = Win {
             hwnd,
@@ -400,6 +403,7 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
             search_focus: false,
             show_hidden: false,
             places: all,
+            cloud_from,
             drives_from,
             zones: Vec::new(),
             hot: None,
