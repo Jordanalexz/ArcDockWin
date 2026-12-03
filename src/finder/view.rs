@@ -1,0 +1,461 @@
+//! Desenho da janela do Finder: barra lateral sobre o Mica, barra de ferramentas, itens em
+//! ícones ou lista, rodapé. Tudo numa DIB (tiny-skia para as formas, DirectWrite para o texto).
+
+use tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+};
+
+use super::items::{self, Col};
+use super::shell::IconKey;
+use super::{BIG, CELL_H, Geo, Hit, Mode, PAD, ROW, SIDE, SMALL, Win};
+use crate::i18n::tr;
+use crate::panel::{Buffer, Font, Palette, TextOp, WHITE, paint, rgba};
+use crate::topbar::rounded_rect;
+
+const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
+const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+
+/// Cores próprias do Finder (o resto vem da paleta dos painéis).
+struct Colors {
+    pane: [u8; 4],
+    stripe: [u8; 4],
+    side: [u8; 4],
+    sel: [u8; 4],
+    sel_text: [f32; 4],
+    soft_sel: [u8; 4],
+    segment: [u8; 4],
+    thumb: [u8; 4],
+    light_off: [u8; 4],
+}
+
+fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
+    let inactive_sel = if light { [216, 216, 220, 255] } else { [68, 68, 72, 255] };
+    Colors {
+        pane: if light { [255, 255, 255, 255] } else { [30, 30, 32, 255] },
+        stripe: if light { [244, 245, 247, 255] } else { [37, 37, 40, 255] },
+        side: if light { [236, 236, 241, 70] } else { [16, 16, 18, 70] },
+        sel: if active { pal.accent } else { inactive_sel },
+        sel_text: if active { WHITE } else { pal.ink },
+        soft_sel: if light { [0, 0, 0, 22] } else { [255, 255, 255, 30] },
+        segment: if light { [0, 0, 0, 30] } else { [255, 255, 255, 40] },
+        thumb: if light { [0, 0, 0, 80] } else { [255, 255, 255, 90] },
+        light_off: if light { [208, 208, 212, 255] } else { [84, 84, 88, 255] },
+    }
+}
+
+/// Colunas da lista: (coluna, x, largura, alinhamento).
+fn list_columns(g: &Geo) -> Vec<(Col, f32, f32, DWRITE_TEXT_ALIGNMENT)> {
+    let s = g.s;
+    let right = g.cx + g.cw - 16.0 * s;
+    let mut x = right;
+    let mut cols = Vec::new();
+    // Da direita para a esquerda; o Tipo sai primeiro quando falta espaço.
+    let wanted: [(Col, f32, DWRITE_TEXT_ALIGNMENT); 3] = [(Col::Kind, 150.0, LEAD), (Col::Size, 84.0, TRAIL), (Col::Modified, 160.0, LEAD)];
+    let min_name = 200.0 * s;
+    for (col, w, align) in wanted {
+        let w = w * s;
+        if col == Col::Kind && x - w - 12.0 * s - g.cx < min_name + (84.0 + 160.0 + 24.0) * s {
+            continue;
+        }
+        x -= w;
+        cols.push((col, x, w, align));
+        x -= 12.0 * s;
+    }
+    let name_x = g.cx + 12.0 * s;
+    cols.push((Col::Name, name_x, (x - name_x).max(60.0 * s), LEAD));
+    cols.reverse();
+    cols
+}
+
+/// Largura da coluna Nome (para a caixa de renomear).
+pub(crate) fn name_width(_w: &Win, g: &Geo) -> f32 {
+    list_columns(g).first().map(|c| c.2).unwrap_or(200.0 * g.s)
+}
+
+fn wide(t: &str) -> Vec<u16> {
+    t.encode_utf16().collect()
+}
+
+pub(crate) fn draw(w: &mut Win) {
+    let g = w.geo();
+    let (bw, bh) = (g.w as i32, g.h as i32);
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    if w.buf.as_ref().is_none_or(|b| b.w != bw || b.h != bh) {
+        w.buf = None;
+        w.buf = Buffer::new(bw, bh);
+    }
+    let Some(buf) = &w.buf else { return };
+    let (memdc, bits) = (buf.memdc, buf.bits);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(bits, (bw * bh * 4) as usize) };
+    // Transparente: o Mica aparece onde nada for pintado (barra lateral).
+    bytes.fill(0);
+    let Some(mut pm) = PixmapMut::from_bytes(bytes, bw as u32, bh as u32) else { return };
+    let s = g.s;
+    let light = crate::light_theme();
+    let pal = Palette::new();
+    let c = colors(light, w.active, &pal);
+    let mut zones: Vec<([f32; 4], Hit)> = Vec::new();
+
+    fill(&mut pm, [0.0, 0.0, g.cx, g.h], 0.0, c.side);
+    fill(&mut pm, [g.cx, 0.0, g.cw, g.h], 0.0, c.pane);
+
+    // ---- Conteúdo (o texto dele vai numa passada própria, antes das barras por cima) ----
+    let mut body: Vec<TextOp> = Vec::new();
+    let clip = [g.cx, g.first, g.w, g.bottom];
+    let n = w.view.len();
+    let folder = w.folder.clone();
+    match w.mode {
+        Mode::List => {
+            let cols = list_columns(&g);
+            let row = ROW * s;
+            let first = (w.scroll / row).floor().max(0.0) as usize;
+            let last = (((w.scroll + g.bottom - g.first) / row).ceil() as usize + 1).min(n);
+            for pos in first..last {
+                let r = w.item_rect(&g, pos);
+                let e = w.items[w.view[pos]].clone();
+                let selected = w.sel.contains(&e.file);
+                if selected {
+                    fill(&mut pm, [r[0] + 6.0 * s, r[1], r[2] - 12.0 * s, r[3]], 5.0 * s, c.sel);
+                } else if pos % 2 == 1 {
+                    fill(&mut pm, [r[0] + 6.0 * s, r[1], r[2] - 12.0 * s, r[3]], 5.0 * s, c.stripe);
+                }
+                let ink = if selected { c.sel_text } else { pal.ink };
+                let dim = if selected { c.sel_text } else { pal.dim };
+                for &(col, x, cw, align) in &cols {
+                    let text = match col {
+                        Col::Name => {
+                            let box_ = [x, r[1] + (ROW - SMALL) / 2.0 * s, SMALL * s, SMALL * s];
+                            let key = IconKey { path: e.path(&folder), px: (SMALL * s).round() as u32, icon_only: true };
+                            icon_or_glyph(&mut pm, &mut body, w.icon(key), box_, e.dir, dim, clip);
+                            let tx = x + (SMALL + 6.0) * s;
+                            // Sem recorte: o "…" do DirectWrite só vale sem ele, e as barras
+                            // desenhadas depois cobrem o que passar do topo ou do rodapé.
+                            body.push(op(&e.name, Font::Body, [tx, r[1], cw - (SMALL + 6.0) * s, r[3]], LEAD, ink, None));
+                            continue;
+                        }
+                        Col::Modified => items::format_date(e.modified),
+                        Col::Size => {
+                            if e.dir {
+                                String::from("--")
+                            } else {
+                                items::format_size(e.size)
+                            }
+                        }
+                        Col::Kind => e.kind.clone(),
+                    };
+                    body.push(op(&text, Font::Body, [x, r[1], cw, r[3]], align, dim, None));
+                }
+            }
+        }
+        Mode::Icons => {
+            let cols = w.columns(&g);
+            let cell_h = CELL_H * s;
+            let top_row = ((w.scroll - PAD * s) / cell_h).floor().max(0.0) as usize;
+            let rows = ((g.bottom - g.first) / cell_h).ceil() as usize + 2;
+            let (first, last) = (top_row * cols, ((top_row + rows) * cols).min(n));
+            for pos in first..last {
+                let r = w.item_rect(&g, pos);
+                let e = w.items[w.view[pos]].clone();
+                let selected = w.sel.contains(&e.file);
+                let big = BIG * s;
+                let (bx, by) = (r[0] + (r[2] - big) / 2.0, r[1] + 6.0 * s);
+                if selected {
+                    fill(&mut pm, [bx - 6.0 * s, by - 5.0 * s, big + 12.0 * s, big + 10.0 * s], 8.0 * s, c.soft_sel);
+                }
+                let key = IconKey { path: e.path(&folder), px: big.round() as u32, icon_only: false };
+                icon_or_glyph(&mut pm, &mut body, w.icon(key), [bx, by, big, big], e.dir, pal.dim, clip);
+                // Nome em até duas linhas; selecionado, numa pílula da cor de destaque.
+                let name = wide(&e.name);
+                let max_w = r[2] - 10.0 * s;
+                let ty = by + big + 7.0 * s;
+                let (tw, full) = w.text.measure(&name, Font::Body, max_w, true);
+                let line = 17.0 * s;
+                // Caixa com a altura inteira (o texto fica no topo) e corte depois da 2ª linha.
+                let th = full.min(2.0 * line).max(line);
+                let name_clip = [r[0], ty, r[0] + r[2], (ty + th + 1.0 * s).min(g.bottom)];
+                if selected {
+                    let pw = tw.min(max_w) + 10.0 * s;
+                    fill(&mut pm, [r[0] + (r[2] - pw) / 2.0, ty - 1.0 * s, pw, th + 3.0 * s], 5.0 * s, c.sel);
+                }
+                let ink = if selected { c.sel_text } else { pal.ink };
+                body.push(TextOp {
+                    text: name,
+                    font: Font::Body,
+                    rect: [r[0] + 5.0 * s, ty, max_w, full.max(line) + 1.0 * s],
+                    align: CENTER,
+                    color: ink,
+                    wrap: true,
+                    clip: Some([name_clip[0], name_clip[1].max(g.first), name_clip[2], name_clip[3]]),
+                });
+            }
+        }
+    }
+
+    // Seleção por retângulo.
+    if let Some(b) = &w.band {
+        let (l, t) = (b.x0.min(b.x1), b.y0.min(b.y1) - w.scroll);
+        let r = [l, t, (b.x0 - b.x1).abs(), (b.y0 - b.y1).abs()];
+        let [ar, ag, ab, _] = pal.accent;
+        fill(&mut pm, r, 2.0 * s, [ar, ag, ab, 40]);
+        stroke(&mut pm, r, 2.0 * s, [ar, ag, ab, 170], 1.0);
+    }
+
+    // Aviso no meio: carregando, erro, pasta vazia.
+    let notice = if let Some(err) = &w.error {
+        Some(err.clone())
+    } else if n == 0 && w.loading {
+        Some(tr("Carregando…"))
+    } else if n == 0 && !w.search.is_empty() {
+        Some(tr("Nenhum resultado"))
+    } else if n == 0 {
+        Some(tr("Pasta vazia"))
+    } else {
+        None
+    };
+    if let Some(t) = notice {
+        body.push(op(&t, Font::Title, [g.cx, g.first, g.cw, g.bottom - g.first], CENTER, pal.dim, None));
+    }
+    w.text.draw(memdc, bw, bh, &body);
+
+    // ---- Barras por cima (cobrem o que rolou para fora) ----
+    let Some(mut pm) = PixmapMut::from_bytes(unsafe { std::slice::from_raw_parts_mut(bits, (bw * bh * 4) as usize) }, bw as u32, bh as u32) else {
+        return;
+    };
+    let mut texts: Vec<TextOp> = Vec::new();
+    // Cabeçalho da lista.
+    if w.mode == Mode::List {
+        fill(&mut pm, [g.cx, g.top, g.cw, g.first - g.top], 0.0, c.pane);
+        line(&mut pm, g.cx, g.first - 1.0, g.cw, pal.line);
+        for (col, x, cw, align) in list_columns(&g) {
+            let label = tr(match col {
+                Col::Name => "Nome",
+                Col::Modified => "Data de Modificação",
+                Col::Size => "Tamanho",
+                Col::Kind => "Tipo",
+            });
+            let r = [x - 6.0 * s, g.top, cw + 12.0 * s, g.first - g.top];
+            if w.hot == Some(Hit::Header(col)) {
+                fill(&mut pm, r, 4.0 * s, pal.hover);
+            }
+            zones.push((r, Hit::Header(col)));
+            let active = w.sort.0 == col;
+            let label = if active { format!("{label} {}", if w.sort.1 { "\u{2191}" } else { "\u{2193}" }) } else { label };
+            texts.push(op(&label, if active { Font::Bold } else { Font::Body }, [x, g.top, cw, g.first - g.top], align, pal.dim, None));
+        }
+    }
+
+    // Barra de ferramentas.
+    fill(&mut pm, [g.cx, 0.0, g.cw, g.top], 0.0, c.pane);
+    line(&mut pm, g.cx, g.top - 1.0, g.cw, pal.line);
+    let btn = 28.0 * s;
+    let by = (g.top - btn) / 2.0;
+    let mut bx = g.cx + 12.0 * s;
+    for (hit, glyph, enabled) in [(Hit::Back, 0xE76Bu16, !w.back.is_empty()), (Hit::Forward, 0xE76C, !w.forward.is_empty())] {
+        let r = [bx, by, btn, btn];
+        if enabled && (w.hot == Some(hit) || w.pressed == Some(hit)) {
+            fill(&mut pm, r, 6.0 * s, if w.pressed == Some(hit) { c.segment } else { pal.hover });
+        }
+        zones.push((r, hit));
+        texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, r, CENTER, if enabled { pal.ink } else { pal.dim }, None));
+        bx += btn + 2.0 * s;
+    }
+    let right = g.w - 12.0 * s;
+    let sw = (200.0 * s).min(g.cw * 0.3);
+    let search = [right - sw, by, sw, btn];
+    let seg_w = 32.0 * s;
+    let seg = [search[0] - 12.0 * s - 2.0 * seg_w, by, 2.0 * seg_w, btn];
+    let title_x = bx + 12.0 * s;
+    texts.push(op(&w.title, Font::Title, [title_x, 0.0, (seg[0] - 12.0 * s - title_x).max(0.0), g.top], LEAD, pal.ink, None));
+
+    // Ícones | Lista.
+    fill(&mut pm, seg, 7.0 * s, pal.control);
+    for (i, (hit, glyph, mode)) in [(Hit::ViewIcons, 0xF0E2u16, Mode::Icons), (Hit::ViewList, 0xE8FD, Mode::List)].into_iter().enumerate() {
+        let r = [seg[0] + i as f32 * seg_w, by, seg_w, btn];
+        if w.mode == mode {
+            fill(&mut pm, [r[0] + 2.0 * s, r[1] + 2.0 * s, r[2] - 4.0 * s, r[3] - 4.0 * s], 5.0 * s, c.segment);
+        } else if w.hot == Some(hit) {
+            fill(&mut pm, [r[0] + 2.0 * s, r[1] + 2.0 * s, r[2] - 4.0 * s, r[3] - 4.0 * s], 5.0 * s, pal.hover);
+        }
+        zones.push((r, hit));
+        texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, r, CENTER, pal.ink, None));
+    }
+
+    // Busca (filtra a pasta aberta).
+    fill(&mut pm, search, 7.0 * s, pal.control);
+    if w.search_focus {
+        stroke(&mut pm, [search[0] + 0.5, search[1] + 0.5, search[2] - 1.0, search[3] - 1.0], 7.0 * s, pal.accent, 1.5 * s);
+    }
+    zones.push((search, Hit::Search));
+    let gx = search[0] + 6.0 * s;
+    texts.push(op("\u{E721}", Font::Icon, [gx, by, 18.0 * s, btn], CENTER, pal.dim, None));
+    let tx = gx + 22.0 * s;
+    let tw = search[2] - (tx - search[0]) - 26.0 * s;
+    if w.search.is_empty() && !w.search_focus {
+        texts.push(op(&tr("Buscar"), Font::Body, [tx, by, tw, btn], LEAD, pal.dim, None));
+    } else {
+        texts.push(op(&w.search, Font::Body, [tx, by, tw, btn], LEAD, pal.ink, None));
+    }
+    if w.search_focus {
+        let cw = w.text.measure(&wide(&w.search), Font::Body, 10_000.0, false).0.min(tw);
+        fill(&mut pm, [tx + cw + 1.0 * s, by + 7.0 * s, 1.0 * s.max(1.0), btn - 14.0 * s], 0.0, [pal.accent[0], pal.accent[1], pal.accent[2], 255]);
+    }
+    if !w.search.is_empty() {
+        let r = [search[0] + search[2] - 24.0 * s, by, 22.0 * s, btn];
+        zones.push((r, Hit::SearchClear));
+        texts.push(op("\u{E711}", Font::Icon, r, CENTER, pal.dim, None));
+    }
+
+    // Rodapé: itens, seleção e espaço livre.
+    fill(&mut pm, [g.cx, g.bottom, g.cw, g.h - g.bottom], 0.0, c.pane);
+    line(&mut pm, g.cx, g.bottom, g.cw, pal.line);
+    let count = if n == 1 { format!("1 {}", tr("item")) } else { format!("{n} {}", tr("itens")) };
+    let picked = w.sel.len();
+    let mut status = if picked > 0 { format!("{picked} {} {count}", tr("de")) } else { count };
+    if picked > 0 {
+        status.push(' ');
+        status.push_str(&tr(if picked == 1 { "selecionado" } else { "selecionados" }));
+    }
+    if let Some(free) = w.free {
+        status.push_str(&format!(", {} {}", items::format_size(free), tr("disponíveis")));
+    }
+    texts.push(op(&status, Font::Small, [g.cx, g.bottom, g.cw, g.h - g.bottom], CENTER, pal.dim, None));
+
+    // Barra de rolagem fina, por cima da lista.
+    let max = w.max_scroll(&g);
+    if max > 0.0 {
+        let track = [g.w - 9.0 * s, g.first + 3.0 * s, 6.0 * s, g.bottom - g.first - 6.0 * s];
+        let visible = g.bottom - g.first;
+        let th = (track[3] * visible / (visible + max)).max(28.0 * s);
+        let ty = track[1] + (w.scroll / max) * (track[3] - th);
+        let r = [track[0], ty, track[2], th];
+        fill(&mut pm, r, 3.0 * s, c.thumb);
+        zones.push(([g.w - 16.0 * s, ty, 16.0 * s, th], Hit::Thumb));
+    }
+
+    // ---- Barra lateral ----
+    // Botões da janela: vermelho, amarelo e verde; cinza com a janela inativa.
+    const LIGHTS: [[u8; 4]; 3] = [[255, 95, 87, 255], [254, 188, 46, 255], [40, 200, 64, 255]];
+    let (d, cy) = (12.0 * s, g.top / 2.0);
+    for (i, color) in LIGHTS.into_iter().enumerate() {
+        let cx = (20.0 + 6.0 + i as f32 * 20.0) * s;
+        let on = w.active || w.lights_hot;
+        fill(&mut pm, [cx - d / 2.0, cy - d / 2.0, d, d], d / 2.0, if on { color } else { c.light_off });
+        stroke(&mut pm, [cx - d / 2.0 + 0.5, cy - d / 2.0 + 0.5, d - 1.0, d - 1.0], d / 2.0, [0, 0, 0, 30], 0.8);
+        if w.lights_hot {
+            symbol(&mut pm, i, cx, cy, s);
+        }
+        zones.push(([cx - d / 2.0 - 3.0 * s, cy - d / 2.0 - 3.0 * s, d + 6.0 * s, d + 6.0 * s], Hit::Light(i as u8)));
+    }
+    let mut y = g.top + 6.0 * s;
+    let row = 28.0 * s;
+    let section = |texts: &mut Vec<TextOp>, y: &mut f32, label: &str| {
+        texts.push(op(&tr(label), Font::Small, [18.0 * s, *y, SIDE * s - 30.0 * s, 22.0 * s], LEAD, pal.dim, None));
+        *y += 22.0 * s;
+    };
+    let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, hit: Hit, current: bool| {
+        let r = [8.0 * s, *y, SIDE * s - 16.0 * s, row];
+        if current {
+            fill(pm, r, 6.0 * s, c.soft_sel);
+        } else if w.hot == Some(hit) {
+            fill(pm, r, 6.0 * s, pal.hover);
+        }
+        zones.push((r, hit));
+        texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, [r[0] + 6.0 * s, *y, 22.0 * s, row], CENTER, rgba(pal.accent), None));
+        texts.push(op(name, Font::Body, [r[0] + 34.0 * s, *y, r[2] - 40.0 * s, row], LEAD, pal.ink, None));
+        *y += row;
+    };
+    section(&mut texts, &mut y, "Favoritos");
+    for (i, p) in w.places.iter().enumerate() {
+        if i == w.drives_from {
+            y += 8.0 * s;
+            section(&mut texts, &mut y, "Locais");
+        }
+        place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, Hit::Place(i), p.path == w.folder);
+    }
+    place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, Hit::Trash, false);
+
+    w.text.draw(memdc, bw, bh, &texts);
+    w.zones = zones;
+}
+
+fn op(text: &str, font: Font, rect: [f32; 4], align: DWRITE_TEXT_ALIGNMENT, color: [f32; 4], clip: Option<[f32; 4]>) -> TextOp {
+    TextOp { text: wide(text), font, rect, align, color, wrap: false, clip }
+}
+
+fn fill(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4]) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if r <= 0.0 {
+        if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            pm.fill_rect(rect, &paint(c), Transform::identity(), None);
+        }
+    } else if let Some(p) = rounded_rect(x, y, w, h, r.min(w / 2.0).min(h / 2.0)) {
+        pm.fill_path(&p, &paint(c), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn stroke(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4], width: f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(p) = rounded_rect(x, y, w, h, r.min(w / 2.0).min(h / 2.0)) {
+        pm.stroke_path(&p, &paint(c), &Stroke { width, ..Default::default() }, Transform::identity(), None);
+    }
+}
+
+fn line(pm: &mut PixmapMut, x: f32, y: f32, w: f32, c: [u8; 4]) {
+    fill(pm, [x, y, w, 1.0], 0.0, c);
+}
+
+/// ×, − e + dos botões da janela (aparecem com o mouse em cima).
+fn symbol(pm: &mut PixmapMut, i: usize, cx: f32, cy: f32, s: f32) {
+    let k = 3.2 * s;
+    let mut pb = PathBuilder::new();
+    match i {
+        0 => {
+            pb.move_to(cx - k, cy - k);
+            pb.line_to(cx + k, cy + k);
+            pb.move_to(cx - k, cy + k);
+            pb.line_to(cx + k, cy - k);
+        }
+        1 => {
+            pb.move_to(cx - k - 0.6 * s, cy);
+            pb.line_to(cx + k + 0.6 * s, cy);
+        }
+        _ => {
+            pb.move_to(cx - k, cy);
+            pb.line_to(cx + k, cy);
+            pb.move_to(cx, cy - k);
+            pb.line_to(cx, cy + k);
+        }
+    }
+    if let Some(p) = pb.finish() {
+        let st = Stroke { width: 1.3 * s, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint([0, 0, 0, 150]), &st, Transform::identity(), None);
+    }
+}
+
+/// Ícone do arquivo dentro de `box_` (proporção mantida); enquanto não chega, um glifo.
+fn icon_or_glyph(pm: &mut PixmapMut, texts: &mut Vec<TextOp>, icon: Option<Pixmap>, box_: [f32; 4], dir: bool, color: [f32; 4], clip: [f32; 4]) {
+    let [x, y, w, h] = box_;
+    match icon {
+        Some(icon) => {
+            let (iw, ih) = (icon.width() as f32, icon.height() as f32);
+            let k = (w / iw).min(h / ih).min(1.0);
+            let (dw, dh) = (iw * k, ih * k);
+            let (dx, dy) = (x + (w - dw) / 2.0, y + (h - dh) / 2.0);
+            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+            pm.draw_pixmap(0, 0, icon.as_ref(), &paint, Transform::from_row(k, 0.0, 0.0, k, dx.round(), dy.round()), None);
+        }
+        None => {
+            let glyph = if dir { 0xE8B7u16 } else { 0xE7C3 };
+            let font = if w > 32.0 { Font::IconLarge } else { Font::Icon };
+            texts.push(TextOp { text: vec![glyph], font, rect: box_, align: CENTER, color, wrap: false, clip: Some(clip) });
+        }
+    }
+}

@@ -8,6 +8,7 @@ mod config;
 mod control;
 mod drag;
 mod banner;
+mod finder;
 mod bluetooth;
 mod brightness;
 mod calendar;
@@ -1703,7 +1704,7 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 use windows::Win32::Foundation::HINSTANCE;
 
 fn main() -> windows::core::Result<()> {
-    if guard::run_if_requested() || wallpaper::preview_if_requested() {
+    if guard::run_if_requested() || wallpaper::preview_if_requested() || finder::run_if_requested() {
         return Ok(());
     }
     i18n::initialize();
@@ -1730,6 +1731,11 @@ fn main() -> windows::core::Result<()> {
         if !config::pins_imported() {
             apps::import_taskbar_pins();
             config::set_pins_imported();
+        }
+        // Uma vez só: o Finder entra no dock, na ponta esquerda (como no macOS).
+        if !config::finder_pinned() {
+            apps::pin_finder_first();
+            config::set_finder_pinned();
         }
         taskbar::hide();
         let mut monitors = display_monitors();

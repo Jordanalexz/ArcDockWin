@@ -150,6 +150,15 @@ pub fn set_pins_imported() {
     set_flag("pins_imported", true);
 }
 
+/// O Finder já foi posto no dock uma vez (se o usuário tirar, não volta).
+pub fn finder_pinned() -> bool {
+    get("finder_pinned").is_some_and(|v| v == "1")
+}
+
+pub fn set_finder_pinned() {
+    set_flag("finder_pinned", true);
+}
+
 /// Ampliação ao passar o mouse.
 pub fn magnify() -> bool {
     flag("magnify")

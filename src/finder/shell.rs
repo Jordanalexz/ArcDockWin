@@ -1,0 +1,367 @@
+//! O que o Finder pede ao Shell do Windows: abrir, menu de contexto, copiar/colar/apagar,
+//! renomear, arrastar para fora, miniaturas (em threads próprias) e aviso de mudanças na pasta.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+use tiny_skia::Pixmap;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, IDataObject};
+use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
+    CMINVOKECOMMANDINFOEX, GCS_VERBW, IContextMenu, IContextMenu3, IShellFolder, IShellItemImageFactory,
+    SEE_MASK_INVOKEIDLIST, SHBindToObject, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
+    SHCNE_ALLEVENTS, SHCNRF_InterruptLevel, SHCNRF_ShellLevel, SHCreateItemFromParsingName, SHDoDragDrop,
+    SHELLEXECUTEINFOW, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHParseDisplayName, SIIGBF, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+};
+use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR};
+
+/// Pasta como objeto do Shell e o PIDL absoluto dela (para o aviso de mudanças).
+struct Folder {
+    obj: IShellFolder,
+    pidl: *mut ITEMIDLIST,
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.pidl as *const c_void)) };
+    }
+}
+
+fn folder(path: &Path) -> Option<Folder> {
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut pidl, 0, None).ok()?;
+        match SHBindToObject::<_, _, IShellFolder>(None, pidl, None) {
+            Ok(obj) => Some(Folder { obj, pidl }),
+            Err(_) => {
+                CoTaskMemFree(Some(pidl as *const c_void));
+                None
+            }
+        }
+    }
+}
+
+/// PIDLs relativos dos itens `names` dentro da pasta (liberados no Drop).
+struct Children(Vec<*mut ITEMIDLIST>);
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        for &p in &self.0 {
+            unsafe { CoTaskMemFree(Some(p as *const c_void)) };
+        }
+    }
+}
+
+fn children(f: &Folder, hwnd: HWND, names: &[String]) -> Option<Children> {
+    let mut out = Children(Vec::new());
+    for name in names {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut attrs = 0u32;
+        unsafe { f.obj.ParseDisplayName(hwnd, None, &HSTRING::from(name), None, &mut pidl, &mut attrs) }.ok()?;
+        out.0.push(pidl);
+    }
+    Some(out)
+}
+
+/// Menu de contexto dos itens (ou do fundo da pasta, com `names` vazio).
+fn context_menu(hwnd: HWND, path: &Path, names: &[String]) -> Option<IContextMenu> {
+    let f = folder(path)?;
+    unsafe {
+        if names.is_empty() {
+            return f.obj.CreateViewObject::<IContextMenu>(hwnd).ok();
+        }
+        let kids = children(&f, hwnd, names)?;
+        let list: Vec<*const ITEMIDLIST> = kids.0.iter().map(|&p| p as *const _).collect();
+        f.obj.GetUIObjectOf::<IContextMenu>(hwnd, &list, None).ok()
+    }
+}
+
+/// Abre um arquivo ou atalho com o programa padrão.
+pub fn open(hwnd: HWND, path: &Path) {
+    let file = HSTRING::from(path.as_os_str());
+    let dir = HSTRING::from(path.parent().map(|p| p.as_os_str()).unwrap_or_default());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+        crate::log::line(&format!("finder: não abriu {}: {e}", path.display()));
+    }
+}
+
+thread_local! {
+    /// Menu do Windows aberto agora: recebe as mensagens dos submenus ("Enviar para", "Novo").
+    static OPEN_MENU: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+}
+
+/// Repassa ao menu aberto as mensagens que montam e desenham os submenus dele.
+pub fn menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        return None;
+    }
+    OPEN_MENU.with(|m| {
+        let m = m.try_borrow().ok()?;
+        let cm = m.as_ref()?;
+        let mut r = LRESULT(0);
+        unsafe { cm.HandleMenuMsg2(msg, wp, lp, Some(&mut r)) }.ok()?;
+        Some(r)
+    })
+}
+
+/// O que o menu de contexto pediu e o Finder faz por conta própria.
+pub enum MenuResult {
+    None,
+    Rename,
+}
+
+/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha.
+pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool) -> MenuResult {
+    let Some(cm) = context_menu(hwnd, path, names) else { return MenuResult::None };
+    const FIRST: u32 = 1;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return MenuResult::None };
+        let mut flags = CMF_NORMAL | CMF_CANRENAME;
+        if extended {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        let mut result = MenuResult::None;
+        if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, flags).is_ok() {
+            OPEN_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as u32;
+            OPEN_MENU.with(|m| *m.borrow_mut() = None);
+            if cmd >= FIRST {
+                let id = (cmd - FIRST) as usize;
+                if verb(&cm, id).as_deref() == Some("rename") {
+                    result = MenuResult::Rename;
+                } else {
+                    invoke(&cm, hwnd, PCSTR(id as *const u8), Some(pt), false);
+                }
+            }
+        }
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
+
+/// Nome do verbo do comando `id` ("rename", "delete"...), se o item tiver um.
+fn verb(cm: &IContextMenu, id: usize) -> Option<String> {
+    let mut buf = [0u16; 64];
+    unsafe { cm.GetCommandString(id, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]).to_lowercase())
+}
+
+fn invoke(cm: &IContextMenu, hwnd: HWND, verb: PCSTR, pt: Option<POINT>, shift: bool) {
+    let dir = HSTRING::new();
+    let mut info = CMINVOKECOMMANDINFOEX {
+        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        hwnd,
+        lpVerb: verb,
+        nShow: SW_SHOWNORMAL.0,
+        lpDirectoryW: PCWSTR(dir.as_ptr()),
+        ..Default::default()
+    };
+    if let Some(pt) = pt {
+        info.fMask |= CMIC_MASK_PTINVOKE;
+        info.ptInvoke = pt;
+    }
+    if shift {
+        info.fMask |= CMIC_MASK_SHIFT_DOWN;
+    }
+    if let Err(e) = unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) } {
+        crate::log::line(&format!("finder: comando do menu falhou: {e}"));
+    }
+}
+
+/// Executa um verbo do Shell nos itens (`copy`, `cut`, `delete`) ou no fundo da pasta (`paste`).
+/// `shift` com `delete` apaga sem passar pela Lixeira (o Windows pergunta antes).
+pub fn run_verb(hwnd: HWND, path: &Path, names: &[String], verb: &str, shift: bool) {
+    let Some(cm) = context_menu(hwnd, path, names) else { return };
+    unsafe {
+        // Alguns menus só aceitam o verbo depois de montados.
+        if let Ok(menu) = CreatePopupMenu() {
+            let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+            let c = std::ffi::CString::new(verb).unwrap_or_default();
+            invoke(&cm, hwnd, PCSTR(c.as_ptr() as *const u8), None, shift);
+            let _ = DestroyMenu(menu);
+        }
+    }
+}
+
+/// Renomeia pelo Shell (mostra o erro do Windows se o nome não vale). Devolve o nome novo no disco.
+pub fn rename(hwnd: HWND, path: &Path, old: &str, new: &str) -> Option<String> {
+    let f = folder(path)?;
+    let kids = children(&f, hwnd, &[old.to_string()])?;
+    let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
+    unsafe {
+        f.obj
+            .SetNameOf(Some(hwnd), kids.0[0], &HSTRING::from(new), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), Some(&mut out))
+            .ok()?;
+        if !out.is_null() {
+            CoTaskMemFree(Some(out as *const c_void));
+        }
+    }
+    Some(new.to_string())
+}
+
+/// Cria "Nova pasta" (ou "Nova pasta 2"...) e devolve o nome.
+pub fn new_folder(path: &Path) -> Option<String> {
+    let base = crate::i18n::tr("Nova pasta");
+    for n in 1..1000 {
+        let name = if n == 1 { base.clone() } else { format!("{base} {n}") };
+        let full = path.join(&name);
+        if full.exists() {
+            continue;
+        }
+        return std::fs::create_dir(&full).ok().map(|_| name);
+    }
+    None
+}
+
+/// Arrasta os itens para outro programa (o Windows cuida de copiar ou mover).
+pub fn drag_out(hwnd: HWND, path: &Path, names: &[String]) {
+    let Some(f) = folder(path) else { return };
+    let Some(kids) = children(&f, hwnd, names) else { return };
+    let list: Vec<*const ITEMIDLIST> = kids.0.iter().map(|&p| p as *const _).collect();
+    unsafe {
+        let Ok(data) = f.obj.GetUIObjectOf::<IDataObject>(hwnd, &list, None) else { return };
+        let _ = SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+}
+
+/// Avisa `hwnd` com `msg` quando algo muda na pasta. Devolve o id para [`unwatch`] (0: falhou).
+pub fn watch(hwnd: HWND, path: &Path, msg: u32) -> u32 {
+    let Some(f) = folder(path) else { return 0 };
+    let entry = SHChangeNotifyEntry { pidl: f.pidl, fRecursive: false.into() };
+    unsafe { SHChangeNotifyRegister(hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel, SHCNE_ALLEVENTS.0 as i32, msg, 1, &entry) }
+}
+
+pub fn unwatch(id: u32) {
+    if id != 0 {
+        unsafe {
+            let _ = SHChangeNotifyDeregister(id);
+        }
+    }
+}
+
+// ---- Miniaturas -------------------------------------------------------------------------
+
+/// Pedido de ícone ou miniatura.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct IconKey {
+    pub path: PathBuf,
+    pub px: u32,
+    /// Só o ícone do tipo (lista); senão a miniatura (fotos, vídeos, PDFs).
+    pub icon_only: bool,
+}
+
+/// Resposta entregue à janela (o ponteiro vai no LPARAM da mensagem).
+pub struct IconDone {
+    pub key: IconKey,
+    /// BGRA pré-multiplicado, pronto para a DIB.
+    pub pixmap: Option<Pixmap>,
+}
+
+struct Queue {
+    jobs: Mutex<Vec<(HWND, u32, IconKey)>>,
+    ready: Condvar,
+}
+
+unsafe impl Send for Queue {}
+unsafe impl Sync for Queue {}
+
+static QUEUE: OnceLock<Queue> = OnceLock::new();
+/// Threads que geram as miniaturas.
+const WORKERS: usize = 2;
+/// Pedidos guardados no máximo (os mais antigos saem: a pasta já mudou).
+const MAX_JOBS: usize = 600;
+
+fn queue() -> &'static Queue {
+    QUEUE.get_or_init(|| {
+        for _ in 0..WORKERS {
+            std::thread::spawn(worker);
+        }
+        Queue { jobs: Mutex::new(Vec::new()), ready: Condvar::new() }
+    })
+}
+
+/// Pede um ícone; a resposta chega como `msg` na janela. O último pedido é atendido primeiro
+/// (o que está na tela agora).
+pub fn request_icon(hwnd: HWND, msg: u32, key: IconKey) {
+    let q = queue();
+    let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.push((hwnd, msg, key));
+    if jobs.len() > MAX_JOBS {
+        let extra = jobs.len() - MAX_JOBS;
+        jobs.drain(..extra);
+    }
+    q.ready.notify_one();
+}
+
+/// Esquece os pedidos de uma janela (mudou de pasta ou fechou).
+pub fn cancel_icons(hwnd: HWND) {
+    if let Some(q) = QUEUE.get() {
+        q.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, ..)| *h != hwnd);
+    }
+}
+
+fn worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let q = queue();
+    loop {
+        let job = {
+            let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(j) = jobs.pop() {
+                    break j;
+                }
+                jobs = q.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let (hwnd, msg, key) = job;
+        let pixmap = load(&key);
+        let done = Box::into_raw(Box::new(IconDone { key, pixmap }));
+        if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(done as isize)) }.is_err() {
+            drop(unsafe { Box::from_raw(done) });
+        }
+    }
+}
+
+fn load(key: &IconKey) -> Option<Pixmap> {
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(key.path.as_os_str()), None).ok()?;
+        let flags: SIIGBF = if key.icon_only { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT };
+        let px = key.px as i32;
+        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
+        let pm = crate::apps::hbitmap_to_pixmap(hbmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        let mut pm = pm?;
+        // O apps.rs devolve RGBA; a janela desenha em BGRA.
+        for p in pm.data_mut().chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        Some(pm)
+    }
+}
+
+/// Caminhos já pedidos e ainda sem resposta (para não pedir duas vezes).
+pub type Pending = HashSet<IconKey>;
