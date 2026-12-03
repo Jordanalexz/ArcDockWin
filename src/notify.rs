@@ -46,6 +46,8 @@ pub struct Notice {
     pub time: i64,
     /// Ícone do app, [`ICON`]² em BGRA pré-multiplicado.
     pub icon: Option<Arc<Vec<u8>>>,
+    /// Janela do balão do Teams que originou esta (0 = veio da central do Windows).
+    pub balloon: isize,
 }
 
 impl Notice {
@@ -72,6 +74,12 @@ static PENDING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
 const BURST: usize = 4;
 /// Espelho da central, a mais nova primeiro.
 static ALL: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+/// As que não passam pela central (balões do Teams, em [`crate::teams`]), a mais nova primeiro.
+static EXTRA: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+/// Quantas dessas ficam guardadas.
+const EXTRA_MAX: usize = 30;
+/// Ids das de fora da central: bem acima dos que o Windows usa.
+const EXTRA_ID: u32 = 0xF000_0000;
 /// Ícones já decodificados, por app (o mesmo app manda várias).
 type IconCache = HashMap<String, Option<Arc<Vec<u8>>>>;
 static ICONS: Mutex<Option<IconCache>> = Mutex::new(None);
@@ -81,9 +89,65 @@ pub fn take() -> Option<Notice> {
     PENDING.lock().ok()?.pop_front()
 }
 
-/// Todas as notificações da central, a mais nova primeiro.
+/// Todas as notificações (as da central e as dos balões do Teams), a mais nova primeiro.
 pub fn all() -> Vec<Notice> {
+    let mut out = ALL.lock().map(|a| a.clone()).unwrap_or_default();
+    if let Ok(extra) = EXTRA.lock()
+        && !extra.is_empty()
+    {
+        out.extend(extra.iter().cloned());
+        out.sort_by_key(|n| std::cmp::Reverse(n.time));
+    }
+    out
+}
+
+/// Só as da central (a leitura compara com elas para saber o que é novo).
+fn central() -> Vec<Notice> {
     ALL.lock().map(|a| a.clone()).unwrap_or_default()
+}
+
+/// Uma notificação de um balão do Teams (ver [`crate::teams`]), com a hora de agora.
+pub fn teams_notice(title: String, body: String, balloon: isize) -> Notice {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(EXTRA_ID);
+    let aumid = crate::teams::AUMID.to_string();
+    let icon = windows::ApplicationModel::AppInfo::GetFromAppUserModelId(&HSTRING::from(&aumid))
+        .and_then(|info| info.DisplayInfo())
+        .ok()
+        .and_then(|display| icon(&aumid, &display));
+    Notice {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        app: "Microsoft Teams".into(),
+        aumid,
+        title,
+        body,
+        time: filetime_now(),
+        icon,
+        balloon,
+    }
+}
+
+/// Entrega uma notificação que não veio da central: vai para a lista, vira cartão e a topbar
+/// é avisada.
+pub fn add(n: Notice) {
+    if let Ok(mut extra) = EXTRA.lock() {
+        extra.insert(0, n.clone());
+        extra.truncate(EXTRA_MAX);
+    }
+    crate::log::line(&format!("notificações: nova de {} (balão)", n.app));
+    if let Ok(mut p) = PENDING.lock() {
+        p.push_back(n);
+    }
+    let hwnd = TARGET.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as _)), WM_NOTICE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn filetime_now() -> i64 {
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64
 }
 
 /// Pede o acesso às notificações, uma vez por sessão. Tem de ser chamado na thread da janela:
@@ -116,6 +180,7 @@ pub fn request_access() {
 /// Relê em segundo plano; avisa `hwnd` com [`WM_NOTICE`] quando algo muda.
 pub fn poll(hwnd: HWND) {
     TARGET.store(hwnd.0 as isize, Ordering::Release);
+    crate::teams::watch();
     start();
 }
 
@@ -187,11 +252,17 @@ fn hook() {
 
 /// Apaga uma notificação (`Some(id)`) ou todas (`None`), aqui e na central do Windows.
 pub fn remove(id: Option<u32>) {
-    if let Ok(mut all) = ALL.lock() {
-        match id {
-            Some(id) => all.retain(|n| n.id != id),
-            None => all.clear(),
+    for list in [&ALL, &EXTRA] {
+        if let Ok(mut all) = list.lock() {
+            match id {
+                Some(id) => all.retain(|n| n.id != id),
+                None => all.clear(),
+            }
         }
+    }
+    // As dos balões do Teams não existem na central.
+    if id.is_some_and(|id| id >= EXTRA_ID) {
+        return;
     }
     std::thread::spawn(move || unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -210,6 +281,10 @@ pub fn remove(id: Option<u32>) {
 
 /// Abre (ou traz para a frente) o app que mandou a notificação.
 pub fn open(n: &Notice) {
+    if n.balloon != 0 {
+        crate::teams::open(n.balloon);
+        return;
+    }
     if n.aumid.is_empty() {
         return;
     }
@@ -221,8 +296,7 @@ pub fn open(n: &Notice) {
 
 /// Quando chegou, como no macOS: "agora", "há 5 min", a hora (hoje) ou o dia.
 pub fn when(time: i64) -> String {
-    let now = unsafe { GetSystemTimeAsFileTime() };
-    let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+    let now = filetime_now();
     let secs = (now - time).max(0) / 10_000_000;
     let en = crate::i18n::is_english();
     if secs < 60 {
@@ -267,7 +341,7 @@ fn read() -> windows::core::Result<bool> {
     }
     let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
     // As já conhecidas não são relidas (o ícone e o texto não mudam).
-    let old: HashMap<u32, Notice> = all().into_iter().map(|n| (n.id, n)).collect();
+    let old: HashMap<u32, Notice> = central().into_iter().map(|n| (n.id, n)).collect();
     let mut now: Vec<Notice> = Vec::new();
     for n in list {
         let Ok(id) = n.Id() else { continue };
@@ -304,8 +378,7 @@ fn read() -> windows::core::Result<bool> {
         *all = now;
     }
     if !fresh.is_empty() {
-        let now = unsafe { GetSystemTimeAsFileTime() };
-        let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+        let now = filetime_now();
         for n in &fresh {
             // O atraso entre o Windows criar a notificação e a island pegá-la.
             let ms = (now - n.time).max(0) / 10_000;
@@ -331,7 +404,7 @@ fn notice(n: &UserNotification, id: u32) -> windows::core::Result<Notice> {
     let time = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
     let key = if aumid.is_empty() { app.clone() } else { aumid.clone() };
     let icon = icon(&key, &display);
-    Ok(Notice { id, app, aumid, title, body, time, icon })
+    Ok(Notice { id, app, aumid, title, body, time, icon, balloon: 0 })
 }
 
 /// Ícone do app (com cache: só decodifica uma vez por app).

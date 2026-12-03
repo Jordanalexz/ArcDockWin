@@ -35,6 +35,7 @@ mod settings;
 mod stacks;
 mod status;
 mod taskbar;
+mod teams;
 mod tint;
 mod tooltip;
 mod topbar;
