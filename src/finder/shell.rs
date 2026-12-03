@@ -268,7 +268,9 @@ pub fn drag_out(hwnd: HWND, path: &Path, names: &[String]) {
     let list: Vec<*const ITEMIDLIST> = kids.0.iter().map(|&p| p as *const _).collect();
     unsafe {
         let Ok(data) = f.obj.GetUIObjectOf::<IDataObject>(hwnd, &list, None) else { return };
-        let _ = SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        if let Err(e) = SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK) {
+            crate::log::line(&format!("finder: arrastar para fora falhou: {e}"));
+        }
     }
 }
 
