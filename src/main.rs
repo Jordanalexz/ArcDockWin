@@ -17,6 +17,7 @@ mod i18n;
 mod keyboard;
 mod launcher;
 mod log;
+mod macbuttons;
 mod media;
 mod minimize;
 mod panel;
@@ -1759,6 +1760,7 @@ fn main() -> windows::core::Result<()> {
         wallpaper::prewarm();
         minimize::init();
         winkey::config_changed();
+        macbuttons::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
@@ -1833,6 +1835,7 @@ unsafe fn teardown() {
     preview::shutdown();
     tooltip::shutdown();
     minimize::shutdown();
+    macbuttons::shutdown();
     wallpaper::shutdown();
     panel::close();
     let docks = DOCKS.with(|d| d.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
