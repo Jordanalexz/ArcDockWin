@@ -81,6 +81,7 @@ enum Opt {
     Autostart,
     WinKey,
     GameMode,
+    FinderFolders,
     AutoUpdate,
 }
 
@@ -302,6 +303,10 @@ fn toggle(o: Opt) {
             config::set_game_mode(!config::game_mode());
             crate::gamemode::config_changed();
         }
+        Opt::FinderFolders => {
+            config::set_finder_folders(!config::finder_folders());
+            crate::finder::explorer::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -471,6 +476,12 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::Autostart, "Iniciar com o Windows", config::autostart()),
                 Row::Toggle(Opt::WinKey, "Tecla Windows abre o lançador", config::win_key_launcher()),
                 Row::Toggle(Opt::GameMode, "Modo jogo (economiza recursos com um jogo na frente)", config::game_mode()),
+                Row::ToggleSub(
+                    Opt::FinderFolders,
+                    "Abrir pastas no Finder",
+                    "Win+E e as janelas do Explorador; com Shift, fica o Explorador",
+                    config::finder_folders(),
+                ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),

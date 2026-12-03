@@ -1790,6 +1790,7 @@ fn main() -> windows::core::Result<()> {
         deskclick::config_changed();
         gamemode::start();
         winkey::config_changed();
+        finder::explorer::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
