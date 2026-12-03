@@ -312,7 +312,9 @@ pub(crate) fn draw(w: &mut Win) {
     let btn = 28.0 * s;
     let by = (g.bar - btn) / 2.0;
     let mut bx = g.cx + 12.0 * s;
-    for (hit, glyph, enabled) in [(Hit::Back, 0xE76Bu16, !w.back.is_empty()), (Hit::Forward, 0xE76C, !w.forward.is_empty())] {
+    // Voltar, Avançar e Pasta acima.
+    let nav = [(Hit::Back, 0xE76Bu16, !w.back.is_empty()), (Hit::Forward, 0xE76C, !w.forward.is_empty()), (Hit::Up, 0xE74A, w.can_go_up())];
+    for (hit, glyph, enabled) in nav {
         let r = [bx, by, btn, btn];
         if enabled && (w.hot == Some(hit) || w.pressed == Some(hit)) {
             fill(&mut pm, r, 6.0 * s, if w.pressed == Some(hit) { c.segment } else { pal.hover });
@@ -326,8 +328,18 @@ pub(crate) fn draw(w: &mut Win) {
     let search = [right - sw, by, sw, btn];
     let seg_w = 32.0 * s;
     let seg = [search[0] - 12.0 * s - 3.0 * seg_w, by, 3.0 * seg_w, btn];
+    // Título: clique abre o menu das pastas acima.
     let title_x = bx + 12.0 * s;
-    texts.push(op(&w.title, Font::Title, [title_x, 0.0, (seg[0] - 12.0 * s - title_x).max(0.0), g.bar], LEAD, pal.ink, None));
+    let room = (seg[0] - 12.0 * s - title_x).max(0.0);
+    let tw = w.text.measure(&wide(&w.title), Font::Title, 10_000.0, false).0.min(room);
+    if tw > 0.0 {
+        let r = [title_x - 6.0 * s, by, tw + 12.0 * s, btn];
+        if w.hot == Some(Hit::Title) || w.pressed == Some(Hit::Title) {
+            fill(&mut pm, r, 6.0 * s, if w.pressed == Some(Hit::Title) { c.segment } else { pal.hover });
+        }
+        zones.push((r, Hit::Title));
+    }
+    texts.push(op(&w.title, Font::Title, [title_x, 0.0, room, g.bar], LEAD, pal.ink, None));
 
     // Ícones | Lista | Galeria.
     fill(&mut pm, seg, 7.0 * s, pal.control);
@@ -590,6 +602,20 @@ pub(crate) fn draw(w: &mut Win) {
     }
 
     w.text.draw(memdc, bw, bh, &texts);
+    // Dica do botão Pasta acima, por cima de tudo (forma e texto numa passada própria).
+    if w.tip
+        && let Some(&(r, _)) = zones.iter().find(|z| z.1 == Hit::Up && w.hot == Some(Hit::Up))
+        && let Some(mut pm) = PixmapMut::from_bytes(unsafe { std::slice::from_raw_parts_mut(bits, (bw * bh * 4) as usize) }, bw as u32, bh as u32)
+    {
+        let text = tr("Pasta acima (Ctrl+↑)");
+        let tw = w.text.measure(&wide(&text), Font::Small, 10_000.0, false).0 + 16.0 * s;
+        let x = r[0].min(g.w - tw - 8.0 * s).max(0.0);
+        let b = [x, r[1] + r[3] + 6.0 * s, tw, 22.0 * s];
+        let (back, edge) = if light { ([250, 250, 252, 255], [0, 0, 0, 45]) } else { ([44, 44, 48, 255], [255, 255, 255, 35]) };
+        fill(&mut pm, b, 5.0 * s, back);
+        stroke(&mut pm, [b[0] + 0.5, b[1] + 0.5, b[2] - 1.0, b[3] - 1.0], 5.0 * s, edge, 1.0);
+        w.text.draw(memdc, bw, bh, &[op(&text, Font::Small, b, CENTER, pal.ink, None)]);
+    }
     w.zones = zones;
 }
 

@@ -91,6 +91,9 @@ const TIMER_CHANGED: usize = 2;
 /// Busca no índice: sai depois de um tempo sem digitar.
 const TIMER_SEARCH: usize = 3;
 const SEARCH_DELAY_MS: u32 = 250;
+/// Dica do botão "Pasta acima": aparece depois de um tempo com o mouse em cima.
+const TIMER_TIP: usize = 4;
+const TIP_DELAY_MS: u32 = 600;
 const EDIT_ID: usize = 100;
 const PICK_EDIT_ID: usize = 101;
 
@@ -138,6 +141,10 @@ pub(crate) enum Hit {
     Light(u8),
     Back,
     Forward,
+    /// Pasta acima (a mãe da pasta aberta).
+    Up,
+    /// Título da pasta na barra de ferramentas: menu com as pastas acima.
+    Title,
     ViewIcons,
     ViewList,
     ViewGallery,
@@ -336,6 +343,8 @@ pub(crate) struct Win {
     /// Dimensões da imagem selecionada na Galeria: caminho pedido e resposta (None até chegar
     /// ou se não for imagem).
     dims: Option<(PathBuf, Option<(u32, u32)>)>,
+    /// A dica do botão em que o mouse está parado já pode aparecer.
+    tip: bool,
 }
 
 impl std::ops::Deref for Win {
@@ -702,6 +711,7 @@ fn create_window(tab: Tab, near: Option<HWND>, at: Option<POINT>) -> Option<HWND
             pick: None,
             gallery_info: true,
             dims: None,
+            tip: false,
         };
         let rc = Rc::new(RefCell::new(win));
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
@@ -806,6 +816,8 @@ enum Cmd {
     TabMenu(usize, POINT),
     /// Obter Informações dos itens (vazio: a pasta aberta).
     Info(Vec<String>),
+    /// Menu das pastas acima da aberta, aberto pelo título, em `POINT` (tela).
+    PathMenu(POINT),
     Trash,
     SysCommand(u32),
 }
@@ -1008,6 +1020,33 @@ impl Win {
             let cur = std::mem::take(&mut self.folder);
             self.back.push(cur);
             self.navigate(next, false);
+        }
+    }
+
+    /// Dá para subir uma pasta? Não na raiz da unidade nem nos resultados da busca (o botão
+    /// fica apagado; o teclado continua subindo da pasta aberta).
+    pub(crate) fn can_go_up(&self) -> bool {
+        self.found.is_none() && self.folder.parent().is_some()
+    }
+
+    /// A pasta aberta e as acima dela, até a raiz da unidade: (nome, caminho).
+    fn ancestors(&self) -> Vec<(String, PathBuf)> {
+        self.folder.ancestors().map(|p| (items::folder_title(p, &self.places), p.to_path_buf())).collect()
+    }
+
+    /// Escolhida no menu do título: navega até ela (com Ctrl, abre numa aba nova em segundo
+    /// plano; no modo escolher não há abas). A própria pasta aberta só sai da busca.
+    fn go_to(&mut self, path: PathBuf, new_tab: bool) {
+        if new_tab && self.pick.is_none() {
+            self.add_tab(path, false);
+        } else if path == self.folder {
+            if !self.search.is_empty() {
+                self.clear_search();
+            }
+        } else {
+            let child = child_of(&self.folder, &path);
+            self.navigate(path, true);
+            self.then_select = child.map(|c| (c, false));
         }
     }
 
@@ -1734,6 +1773,7 @@ impl Win {
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         self.cancel_rename();
+        self.tip = false;
         unsafe {
             SetCapture(self.hwnd);
         }
@@ -1862,6 +1902,17 @@ impl Win {
         let hot = self.zone_at(x, y);
         let s = self.scale;
         let lights = x < (20.0 + 3.0 * 12.0 + 2.0 * 8.0 + 6.0) * s && y < BAR * s;
+        if hot != self.hot {
+            // A dica do botão Pasta acima espera o mouse parar em cima dele.
+            self.tip = false;
+            unsafe {
+                if hot == Some(Hit::Up) {
+                    SetTimer(Some(self.hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+                }
+            }
+        }
         if hot != self.hot || lights != self.lights_hot {
             self.hot = hot;
             self.lights_hot = lights;
@@ -1968,6 +2019,17 @@ impl Win {
             }
             Hit::Back => self.go_back(),
             Hit::Forward => self.go_forward(),
+            Hit::Up if self.can_go_up() => self.go_up(),
+            Hit::Up => {}
+            Hit::Title => {
+                // Logo abaixo do título, alinhado à esquerda dele.
+                let r = self.zones.iter().find(|z| z.1 == Hit::Title)?.0;
+                let mut pt = POINT { x: r[0] as i32, y: (r[1] + r[3]) as i32 };
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+                }
+                return Some(Cmd::PathMenu(pt));
+            }
             Hit::ViewIcons => self.set_mode(Mode::Icons),
             Hit::ViewList => self.set_mode(Mode::List),
             Hit::ViewGallery => self.set_mode(Mode::Gallery),
@@ -2710,6 +2772,15 @@ fn run(hwnd: HWND, cmd: Cmd) {
             create_window(tab, Some(hwnd), under_mouse.then_some(pt));
             return;
         }
+        Cmd::PathMenu(pt) => {
+            let Some(chain) = with_win(hwnd, |w| w.ancestors()) else { return };
+            let px = with_win(hwnd, |w| (16.0 * w.scale).round() as u32).unwrap_or(16);
+            if let Some(i) = shell::folder_menu(hwnd, &chain, px, pt) {
+                let new_tab = key_down(VK_CONTROL.0);
+                let path = chain[i].1.clone();
+                with_win(hwnd, |w| w.go_to(path, new_tab));
+            }
+        }
         Cmd::TabMenu(i, pt) => {
             let labels = [tr("Fechar aba"), tr("Fechar outras abas"), tr("Mover aba para nova janela")];
             match shell::simple_menu(hwnd, &labels, pt) {
@@ -2988,6 +3059,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSELEAVE => {
                 with_win(hwnd, |w| {
                     w.tracking = false;
+                    w.tip = false;
+                    let _ = KillTimer(Some(hwnd), TIMER_TIP);
                     if w.hot.take().is_some() || std::mem::take(&mut w.lights_hot) {
                         w.redraw();
                     }
@@ -3151,6 +3224,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if w.search_due {
                             w.start_search();
                         }
+                    } else if wp.0 == TIMER_TIP {
+                        w.tip = w.hot == Some(Hit::Up);
+                        w.redraw();
                     } else {
                         w.redraw();
                     }

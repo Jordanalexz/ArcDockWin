@@ -254,6 +254,75 @@ pub fn simple_menu(hwnd: HWND, items: &[String], pt: POINT) -> Option<usize> {
     }
 }
 
+/// Menu de pastas com o ícone de cada uma (`px`: lado do ícone), em `pt` (tela); a primeira
+/// vem em negrito (a pasta aberta). Devolve o índice escolhido.
+pub fn folder_menu(hwnd: HWND, items: &[(String, PathBuf)], px: u32, pt: POINT) -> Option<usize> {
+    use windows::Win32::Graphics::Gdi::HBITMAP;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        InsertMenuItemW, MENUITEMINFOW, MFS_DEFAULT, MIIM_BITMAP, MIIM_ID, MIIM_STATE, MIIM_STRING, TPM_LEFTBUTTON,
+    };
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let mut bitmaps: Vec<HBITMAP> = Vec::new();
+        for (i, (text, path)) in items.iter().enumerate() {
+            let mut wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STRING,
+                wID: i as u32 + 1,
+                dwTypeData: windows::core::PWSTR(wide.as_mut_ptr()),
+                ..Default::default()
+            };
+            if i == 0 {
+                info.fMask |= MIIM_STATE;
+                info.fState = MFS_DEFAULT;
+            }
+            // O ícone da pasta (o mesmo do Explorador), num bitmap com alfa.
+            if let Some(bmp) = load(&IconKey { path: path.clone(), px, want: Want::Icon }).and_then(|pm| menu_bitmap(&pm)) {
+                info.fMask |= MIIM_BITMAP;
+                info.hbmpItem = bmp;
+                bitmaps.push(bmp);
+            }
+            let _ = InsertMenuItemW(menu, i as u32, true, &info);
+        }
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        for b in bitmaps {
+            let _ = DeleteObject(HGDIOBJ(b.0));
+        }
+        cmd.checked_sub(1)
+    }
+}
+
+/// Bitmap de 32 bits com alfa pré-multiplicado (o que o menu do Windows desenha com
+/// transparência), a partir de um pixmap já em BGRA.
+fn menu_bitmap(pm: &Pixmap) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS};
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pm.data().as_ptr(), bits as *mut u8, pm.data().len());
+        Some(dib)
+    }
+}
+
 /// Nome do verbo do comando `id` ("rename", "delete"...), se o item tiver um.
 fn verb(cm: &IContextMenu, id: usize) -> Option<String> {
     let mut buf = [0u16; 64];
