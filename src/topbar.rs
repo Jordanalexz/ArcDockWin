@@ -636,7 +636,7 @@ impl Bar {
             },
             // Nome do app em negrito e os títulos dos menus, cada um clicável.
             Module::AppMenu => {
-                if let Some((name, titles)) = crate::appmenu::bar_titles() {
+                if let Some((name, titles)) = crate::appmenu::bar_titles(self.hmon) {
                     let mut x = 0.0;
                     let entries = std::iter::once((Kind::AppName, name, &self.bold_fmt))
                         .chain(titles.into_iter().enumerate().map(|(i, t)| (Kind::AppMenu(i), t, &self.text_fmt)));
@@ -1681,7 +1681,7 @@ fn open_app_menu(hwnd: HWND, kind: Kind) {
     let mut kind = kind;
     loop {
         let Some(which) = to_which(kind) else { break };
-        let Some((anchor, zones)) = with_bar(hwnd, |b| {
+        let Some((anchor, zones, hmon)) = with_bar(hwnd, |b| {
             let it = b.items.iter().find(|i| i.kind == kind)?;
             let anchor = POINT { x: b.rect.left + it.l.round() as i32, y: b.rect.bottom };
             let zones = b
@@ -1699,12 +1699,12 @@ fn open_app_menu(hwnd: HWND, kind: Kind) {
                 .collect();
             b.menu_open = Some(kind);
             b.redraw();
-            Some((anchor, zones))
+            Some((anchor, zones, b.hmon))
         })
         .flatten() else {
             break;
         };
-        let next = crate::appmenu::open(hwnd, which, anchor, zones);
+        let next = crate::appmenu::open(hwnd, hmon, which, anchor, zones);
         with_bar(hwnd, |b| {
             b.menu_open = None;
             b.hot = None;

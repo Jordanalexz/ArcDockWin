@@ -10,11 +10,15 @@
 //!
 //! Com um menu aberto, passar o ponteiro sobre outro título ou usar as setas ← → troca de menu,
 //! como numa barra de menus normal.
+//!
+//! Cada monitor tem o seu app: a barra de cada tela mostra o último app que esteve em foco
+//! nela (o Windows só tem um foco por vez), e os menus dela agem nesse app.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_RIGHT,
     VK_SHIFT,
@@ -43,7 +47,8 @@ struct Current {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+    /// App de cada monitor (HMONITOR como número).
+    static CURRENT: RefCell<Vec<(isize, Current)>> = const { RefCell::new(Vec::new()) };
     /// Enquanto um menu está aberto: títulos da barra (tela), o que está aberto, o menu de
     /// cima (as setas só trocam de menu nele) e para onde trocar ao fechar.
     static ZONES: RefCell<Vec<(RECT, Which)>> = const { RefCell::new(Vec::new()) };
@@ -52,23 +57,53 @@ thread_local! {
     static SWITCH: Cell<Option<Which>> = const { Cell::new(None) };
 }
 
-/// Nome do app e títulos dos menus para a barra (None: nada em foco, como a área de trabalho).
-pub fn bar_titles() -> Option<(String, Vec<String>)> {
-    CURRENT.with_borrow(|c| c.as_ref().map(|c| (c.name.clone(), c.titles.clone())))
+/// App da barra do monitor `hmon` (só se a janela dele ainda existe).
+fn with_current<R>(hmon: HMONITOR, f: impl FnOnce(&Current) -> R) -> Option<R> {
+    CURRENT.with_borrow(|list| {
+        list.iter()
+            .find(|(m, c)| *m == hmon.0 as isize && unsafe { IsWindow(Some(c.win)) }.as_bool())
+            .map(|(_, c)| f(c))
+    })
 }
 
-/// O primeiro plano mudou: relê o app. `true` se a barra precisa refazer o layout.
+/// Nome do app e títulos dos menus para a barra do monitor `hmon` (None: nada, como na área de
+/// trabalho).
+pub fn bar_titles(hmon: HMONITOR) -> Option<(String, Vec<String>)> {
+    with_current(hmon, |c| (c.name.clone(), c.titles.clone()))
+}
+
+/// O primeiro plano mudou: relê o app e guarda no monitor da janela. `true` se alguma barra
+/// precisa refazer o layout.
 pub fn foreground_changed(fg: HWND) -> bool {
     let next = unsafe { read_app(fg) };
     match next {
         // Janela nossa sem menu (barra, dock, painel): mantém o app de antes.
         Read::Keep => false,
-        Read::Clear => CURRENT.with_borrow_mut(|c| c.take().is_some()),
-        Read::App(app) => CURRENT.with_borrow_mut(|c| {
-            let same = c.as_ref().is_some_and(|o| o.win == app.win && o.name == app.name && o.titles == app.titles);
-            *c = Some(app);
-            !same
-        }),
+        // Área de trabalho: limpa a tela onde o ponteiro está (a mesa cobre todos os monitores).
+        Read::Clear => {
+            let mut pt = POINT::default();
+            let hmon = unsafe {
+                let _ = GetCursorPos(&mut pt);
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            };
+            CURRENT.with_borrow_mut(|list| {
+                let before = list.len();
+                list.retain(|(m, _)| *m != hmon.0 as isize);
+                list.len() != before
+            })
+        }
+        Read::App(app) => {
+            let hmon = unsafe { MonitorFromWindow(app.win, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+            CURRENT.with_borrow_mut(|list| {
+                let same = list
+                    .iter()
+                    .any(|(m, o)| *m == hmon && o.win == app.win && o.name == app.name && o.titles == app.titles);
+                // A janela pode ter vindo de outra tela: sai de lá.
+                list.retain(|(m, o)| *m != hmon && o.win != app.win);
+                list.push((hmon, app));
+                !same
+            })
+        }
     }
 }
 
@@ -312,10 +347,8 @@ fn app_windows(pid: u32) -> Vec<HWND> {
 
 /// Abre o menu `which` embaixo de `anchor` (tela). `zones`: títulos da barra em coordenadas de
 /// tela, para trocar de menu passando o ponteiro ou com as setas. Retorna o próximo a abrir.
-pub fn open(owner: HWND, which: Which, anchor: POINT, zones: Vec<(RECT, Which)>) -> Option<Which> {
-    let Some((win, menu_owner, pid, name)) =
-        CURRENT.with_borrow(|c| c.as_ref().map(|c| (c.win, c.menu_owner, c.pid, c.name.clone())))
-    else {
+pub fn open(owner: HWND, hmon: HMONITOR, which: Which, anchor: POINT, zones: Vec<(RECT, Which)>) -> Option<Which> {
+    let Some((win, menu_owner, pid, name)) = with_current(hmon, |c| (c.win, c.menu_owner, c.pid, c.name.clone())) else {
         return None;
     };
     unsafe {
