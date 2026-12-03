@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -176,7 +176,7 @@ pub fn context_menu(hwnd: HWND, source: &str, anchor: POINT) {
             let _ = AppendMenuW(menu, flags, MENU_EMPTY, &empty);
         }
         let _ = SetForegroundWindow(hwnd);
-        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN;
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::side::Side::current().menu_flags();
         let cmd = TrackPopupMenu(menu, flags, anchor.x, anchor.y, None, hwnd, None);
         let _ = DestroyMenu(menu);
         match (cmd.0 as usize, source) {
@@ -242,6 +242,9 @@ impl Pile {
 impl PanelContent for Pile {
     fn centered(&self) -> bool {
         true
+    }
+    fn beside(&self) -> Option<crate::side::Side> {
+        Some(crate::side::Side::current()).filter(|s| s.vertical())
     }
     fn above(&self) -> bool {
         true

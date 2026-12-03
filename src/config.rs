@@ -188,6 +188,15 @@ pub fn set_own_win_d(on: bool) {
 }
 
 /// Esconder o dock quando uma janela encosta nele.
+/// Lado da tela do dock: "bottom", "left" ou "right" (side.rs).
+pub fn dock_side() -> String {
+    get("dock_side").unwrap_or_else(|| "bottom".into())
+}
+
+pub fn set_dock_side(side: &str) {
+    set("dock_side", side.into());
+}
+
 pub fn autohide() -> bool {
     flag("autohide")
 }

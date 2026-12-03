@@ -96,6 +96,8 @@ enum Act {
     Update,
     /// Traz de novo os fixados da barra de tarefas do Windows.
     ImportPins,
+    /// Menu com o lado da tela do dock.
+    DockSide,
     /// Módulo da barra do topo: liga/desliga, zona, sobe (-1) ou desce (+1).
     ModOn(Module),
     ModZone(Module, BarZone),
@@ -158,6 +160,32 @@ static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
 
 pub fn hwnd() -> HWND {
     HWND(HWND_OPEN.load(Ordering::Relaxed) as *mut c_void)
+}
+
+/// Menu do lado da tela do dock (embaixo, à esquerda, à direita).
+fn side_menu() {
+    use crate::side::Side;
+    let current = Side::current();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, s) in Side::ALL.into_iter().enumerate() {
+            let flags = if s == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(tr(s.label())));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let owner = HWND(HWND_OPEN.load(Ordering::Relaxed) as *mut c_void);
+        let _ = SetForegroundWindow(owner);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        if let Some(&s) = picked.checked_sub(1).and_then(|i| Side::ALL.get(i))
+            && s != current
+        {
+            config::set_dock_side(s.key());
+            crate::apply_settings(true);
+        }
+    }
+    with_win(|w| w.redraw());
 }
 
 fn with_win<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -342,6 +370,7 @@ fn run(act: Act) {
             crate::apps::import_taskbar_pins();
             crate::reload_pins();
         }
+        Act::DockSide => side_menu(),
         Act::Slider(..) => {}
     }
 }
@@ -377,6 +406,7 @@ fn blocks(page: usize) -> Vec<Block> {
         0 => {
             let zoom = config::magnify();
             vec![Block::Card(vec![
+                Row::Button("Posição na tela", crate::side::Side::current().label(), Act::DockSide),
                 Row::Slider(Opt::IconSize, "Tamanho dos ícones", value(Opt::IconSize), slider_label(Opt::IconSize), true),
                 Row::Toggle(Opt::Magnify, "Ampliação ao passar o mouse", zoom),
                 Row::Slider(

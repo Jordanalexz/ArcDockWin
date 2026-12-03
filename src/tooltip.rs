@@ -46,7 +46,8 @@ struct State {
     glass: HWND,
     fx: Option<crate::glass::Glass>,
     /// Texto, escala e tema do que está desenhado (redesenha só se mudar).
-    drawn: Option<(String, u32, bool)>,
+    /// Texto, escala, tema e se tem a seta (só com o dock embaixo).
+    drawn: Option<(String, u32, bool, bool)>,
     surface: Option<Surface>,
     pos: POINT,
     visible: bool,
@@ -118,10 +119,13 @@ pub fn show(text: &str, anchor: POINT, scale: f32, light: bool) {
         return hide();
     }
     let Some(hwnd) = ensure() else { return };
-    let key = (text.to_string(), (scale * 100.0).round() as u32, light);
+    // Nas laterais o balão fica ao lado do ícone, sem a seta.
+    let side = crate::side::Side::current();
+    let arrow = !side.vertical();
+    let key = (text.to_string(), (scale * 100.0).round() as u32, light, arrow);
     let stale = ST.with_borrow(|s| s.as_ref().is_some_and(|s| s.drawn.as_ref() != Some(&key)));
     if stale {
-        let surface = draw(text, scale, light);
+        let surface = draw(text, scale, light, arrow);
         ST.with_borrow_mut(|s| {
             let Some(s) = s.as_mut() else { return };
             if let Some(old) = s.surface.take() {
@@ -147,11 +151,8 @@ pub fn show(text: &str, anchor: POINT, scale: f32, light: bool) {
         unsafe {
             let _ = GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi);
         }
-        let m = mi.rcMonitor;
-        let mut x = anchor.x - sf.w / 2;
-        x = x.clamp(m.left + 4, (m.right - sf.w - 4).max(m.left + 4));
-        let y = (anchor.y - (GAP * scale).round() as i32 - sf.h).max(m.top);
-        let pos = POINT { x, y };
+        let pos = side.popup(anchor, sf.w, sf.h, (GAP * scale).round() as i32, mi.rcMonitor, 4);
+        let (x, y) = (pos.x, pos.y);
         if s.visible && pos.x == s.pos.x && pos.y == s.pos.y {
             return;
         }
@@ -249,7 +250,7 @@ fn bubble(w: f32, h: f32, r: f32, aw: f32, ah: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-fn draw(text: &str, scale: f32, light: bool) -> Option<Surface> {
+fn draw(text: &str, scale: f32, light: bool, arrow: bool) -> Option<Surface> {
     let (target, dwrite) = crate::topbar::shared_d2d().ok()?;
     let wide: Vec<u16> = text.encode_utf16().collect();
     unsafe {
@@ -273,7 +274,8 @@ fn draw(text: &str, scale: f32, light: bool) -> Option<Surface> {
         probe.GetMetrics(&mut m).ok()?;
 
         let box_h = (BOX_H * scale).round();
-        let arrow_h = (ARROW_H * scale).round();
+        let arrow_h = if arrow { (ARROW_H * scale).round() } else { 0.0 };
+        let arrow_w = if arrow { ARROW_W * scale } else { 0.0 };
         let w = (m.width + 2.0 * PAD_X * scale).ceil().min(600.0 * scale) as i32;
         let h = (box_h + arrow_h) as i32;
         let mut pm = Pixmap::new(w as u32, h as u32)?;
@@ -282,7 +284,7 @@ fn draw(text: &str, scale: f32, light: bool) -> Option<Surface> {
         } else {
             ([40, 40, 44, 150], [255, 255, 255, 58], D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.97, a: 1.0 })
         };
-        let path = bubble(w as f32, h as f32, RADIUS * scale, ARROW_W * scale, arrow_h)?;
+        let path = bubble(w as f32, h as f32, RADIUS * scale, arrow_w, arrow_h)?;
         pm.fill(Color::TRANSPARENT);
         pm.fill_path(&path, &solid(fill), FillRule::Winding, Transform::identity(), None);
         let stroke = Stroke { width: scale.max(1.0), ..Default::default() };

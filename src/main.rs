@@ -27,6 +27,7 @@ mod power;
 mod preview;
 mod render;
 mod settings;
+mod side;
 mod stacks;
 mod status;
 mod taskbar;
@@ -69,13 +70,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::core::{HSTRING, PCWSTR, w};
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage,
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use apps::App;
 use render::{Metrics, Theme};
+use side::Side;
 
 const TIMER_REFRESH: usize = 2;
 const TIMER_EDGE: usize = 3;
@@ -180,10 +182,10 @@ impl Dock {
     unsafe fn new(hwnd: HWND, glass: HWND, monitor: HMONITOR, bounds: RECT, primary: bool) -> Self {
         unsafe {
             let scale = monitor_scale(monitor);
-            let w = bounds.right - bounds.left;
             let m = Metrics::new(scale);
             let h = m.window_height();
-            let (dib, bits) = dib(w, h);
+            let (w, pos) = frame(monitor, bounds, m.side, h);
+            let (dib, bits) = if m.side.vertical() { dib(h, w) } else { dib(w, h) };
             let memdc = CreateCompatibleDC(None);
             SelectObject(memdc, dib);
 
@@ -208,7 +210,7 @@ impl Dock {
                 memdc,
                 dib,
                 bits,
-                pos: POINT { x: bounds.left, y: bounds.bottom - h },
+                pos,
                 mx: 0.0,
                 mx_target: 0.0,
                 mouse_step: Instant::now(),
@@ -345,8 +347,8 @@ impl Dock {
             .enumerate()
             .map(|(k, m)| {
                 slots.get(at + k).map_or_else(RECT::default, |s| {
-                    let (l, t, r, b) = render::mini_rect(s, bottom, m.aspect);
-                    RECT { left: l.round() as i32, top: t.round() as i32, right: r.round() as i32, bottom: b.round() as i32 }
+                    let (l, t, r, b) = render::mini_rect(s, bottom, m.aspect, self.m.side);
+                    self.win_rect(l, t, r, b)
                 })
             })
             .collect()
@@ -360,9 +362,7 @@ impl Dock {
         }
         let rects = self.mini_rects(slots);
         let radius = slots.get(self.mini_at()).map_or(0.0, render::mini_radius).round() as i32;
-        let pos = POINT { x: self.pos.x, y: self.pos.y + self.offset() };
-        let size = SIZE { cx: self.pixmap.width() as i32, cy: self.pixmap.height() as i32 };
-        self.shelf.place(self.hwnd, pos, size, &rects, radius);
+        self.shelf.place(self.hwnd, self.origin(), self.win_size(), &rects, radius);
     }
 
     /// Clique numa janela minimizada: fecha o espaço dela e devolve a janela e o retângulo da
@@ -371,7 +371,7 @@ impl Dock {
         let i = self.hit(x)?;
         let k = self.mini_index(i)?;
         let r = *self.mini_rects(&self.slots()).get(k)?;
-        let (dx, dy) = (self.pos.x, self.pos.y + self.offset());
+        let POINT { x: dx, y: dy } = self.origin();
         let win = self.shelf.items[k].win;
         self.shelf.close(win);
         self.start_anim();
@@ -397,14 +397,66 @@ impl Dock {
         let slots = render::layout(&w, &self.seps(), self.pixmap.width() as f32, &self.m, self.mx, 0.0);
         let (_, _, _, b) = render::box_rect(&slots, &self.m, self.pixmap.height() as f32)?;
         let aspect = self.shelf.items.get(k).filter(|m| m.win == win).map_or_else(|| minidock::aspect(win), |m| m.aspect);
-        let (l, t, r, b) = render::mini_rect(slots.get(at + k)?, b as f32 - self.m.pad, aspect);
-        let (dx, dy) = (self.pos.x, self.pos.y);
-        Some(RECT {
-            left: dx + l.round() as i32,
-            top: dy + t.round() as i32,
-            right: dx + r.round() as i32,
-            bottom: dy + b.round() as i32,
-        })
+        let (l, t, r, b) = render::mini_rect(slots.get(at + k)?, b as f32 - self.m.pad, aspect, self.m.side);
+        Some(self.screen_rect(l, t, r, b, false))
+    }
+
+    // ---- Lado da tela (side.rs): o desenho é deitado; a janela, conforme o lado ----
+
+    /// Espessura da janela (a altura do desenho deitado).
+    fn thick(&self) -> f32 {
+        self.pixmap.height() as f32
+    }
+
+    /// Tamanho da janela na tela.
+    fn win_size(&self) -> SIZE {
+        let (len, thick) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
+        if self.m.side.vertical() { SIZE { cx: thick, cy: len } } else { SIZE { cx: len, cy: thick } }
+    }
+
+    /// Canto da janela na tela, já com o quanto ela andou para esconder.
+    fn origin(&self) -> POINT {
+        let (ox, oy) = self.m.side.outward();
+        let off = self.offset();
+        POINT { x: self.pos.x + ox * off, y: self.pos.y + oy * off }
+    }
+
+    /// Retângulo do desenho deitado em coordenadas da janela.
+    fn win_rect(&self, l: f32, t: f32, r: f32, b: f32) -> RECT {
+        let side = self.m.side;
+        let (ax, ay) = side.to_window(l, t, self.thick());
+        let (bx, by) = side.to_window(r, b, self.thick());
+        RECT {
+            left: ax.min(bx).round() as i32,
+            top: ay.min(by).round() as i32,
+            right: ax.max(bx).round() as i32,
+            bottom: ay.max(by).round() as i32,
+        }
+    }
+
+    /// Retângulo do desenho deitado na tela (`slid`: com o deslocamento de esconder).
+    fn screen_rect(&self, l: f32, t: f32, r: f32, b: f32, slid: bool) -> RECT {
+        let w = self.win_rect(l, t, r, b);
+        let o = if slid { self.origin() } else { self.pos };
+        RECT { left: o.x + w.left, top: o.y + w.top, right: o.x + w.right, bottom: o.y + w.bottom }
+    }
+
+    /// Ponto do desenho deitado na tela, com o deslocamento de esconder.
+    fn screen_pt(&self, u: f32, v: f32) -> POINT {
+        let (x, y) = self.m.side.to_window(u, v, self.thick());
+        let o = self.origin();
+        POINT { x: o.x + x.round() as i32, y: o.y + y.round() as i32 }
+    }
+
+    /// Cursor da tela no desenho deitado.
+    fn logical(&self, pt: POINT) -> (f32, f32) {
+        let o = self.origin();
+        self.m.side.to_logical((pt.x - o.x) as f32, (pt.y - o.y) as f32, self.thick())
+    }
+
+    /// Mouse de uma mensagem da janela no desenho deitado.
+    fn mouse(&self, lp: LPARAM) -> (f32, f32) {
+        self.m.side.to_logical(mouse_x(lp), mouse_y(lp), self.thick())
     }
 
     /// Pilhas da ponta direita: Downloads e depois a Lixeira, sempre a última
@@ -432,15 +484,17 @@ impl Dock {
     /// `reload`: recarrega os ícones no tamanho novo (no fim do arrasto do controle).
     fn apply_settings(&mut self, reload: bool) {
         self.scale = monitor_scale(self.monitor);
-        let w = self.monitor_bounds.right - self.monitor_bounds.left;
+        let old_side = self.m.side;
         self.m = Metrics::new(self.scale);
         self.theme = Theme::new(light_theme(), accent_color());
         if let Some(fx) = &self.glass_fx {
             fx.set_radius(self.m.radius);
         }
         let h = self.m.window_height();
-        if h as u32 != self.pixmap.height() {
-            let (dib, bits) = dib(w, h);
+        let (w, pos) = frame(self.monitor, self.monitor_bounds, self.m.side, h);
+        let turned = self.m.side.vertical() != old_side.vertical();
+        if h as u32 != self.pixmap.height() || w as u32 != self.pixmap.width() || turned {
+            let (dib, bits) = if self.m.side.vertical() { dib(h, w) } else { dib(w, h) };
             unsafe {
                 let old = SelectObject(self.memdc, dib);
                 let _ = DeleteObject(old);
@@ -448,7 +502,12 @@ impl Dock {
             self.dib = dib;
             self.bits = bits;
             self.pixmap = Pixmap::new(w as u32, h as u32).expect("pixmap");
-            self.pos.y = self.monitor_bounds.bottom - h;
+        }
+        self.pos = pos;
+        // Trocou de lado: o arrasto em andamento não vale mais.
+        if self.m.side != old_side {
+            self.drag = drag::Drag::default();
+            tooltip::hide();
         }
         let size = self.m.max.ceil() as i32;
         if reload && size != self.icon_size {
@@ -474,7 +533,11 @@ impl Dock {
             cbSize: size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
             uCallbackMessage: WM_DOCK_APPBAR,
-            uEdge: ABE_BOTTOM,
+            uEdge: match self.m.side {
+                Side::Bottom => ABE_BOTTOM,
+                Side::Left => ABE_LEFT,
+                Side::Right => ABE_RIGHT,
+            },
             ..Default::default()
         };
         unsafe {
@@ -491,9 +554,17 @@ impl Dock {
             let b = self.monitor_bounds;
             // Dock em repouso (sem o espaço livre do zoom) mais a distância até a borda.
             let h = (self.m.margin + self.m.base + 2.0 * self.m.pad).ceil() as i32;
-            abd.rc = RECT { left: b.left, top: b.bottom - h, right: b.right, bottom: b.bottom };
+            abd.rc = match self.m.side {
+                Side::Bottom => RECT { left: b.left, top: b.bottom - h, right: b.right, bottom: b.bottom },
+                Side::Left => RECT { left: b.left, top: b.top, right: b.left + h, bottom: b.bottom },
+                Side::Right => RECT { left: b.right - h, top: b.top, right: b.right, bottom: b.bottom },
+            };
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.top = abd.rc.bottom - h;
+            match self.m.side {
+                Side::Bottom => abd.rc.top = abd.rc.bottom - h,
+                Side::Left => abd.rc.right = abd.rc.left + h,
+                Side::Right => abd.rc.left = abd.rc.right - h,
+            }
             SHAppBarMessage(ABM_SETPOS, &mut abd);
         }
     }
@@ -582,21 +653,36 @@ impl Dock {
         self.update_glass(render::box_rect(&slots, &self.m, self.pixmap.height() as f32));
         self.place_minis(&slots);
 
-        // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
+        // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado. Nas laterais, o
+        // desenho deitado gira na cópia (os ícones já vêm virados para ficar em pé).
         let src = self.pixmap.data();
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, src.len()) };
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+        let (len, thick) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        match self.m.side {
+            Side::Bottom => {
+                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+                }
+            }
+            side => {
+                for (v, row) in src.chunks_exact(len * 4).enumerate() {
+                    let x = if side == Side::Left { thick - 1 - v } else { v };
+                    for (u, s) in row.chunks_exact(4).enumerate() {
+                        let i = (u * thick + x) * 4;
+                        dst[i..i + 4].copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+                    }
+                }
+            }
         }
 
-        let size = SIZE { cx: self.pixmap.width() as i32, cy: self.pixmap.height() as i32 };
+        let size = self.win_size();
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let pos = POINT { x: self.pos.x, y: self.pos.y + self.offset() };
+        let pos = self.origin();
         unsafe {
             let _ = UpdateLayeredWindow(
                 self.hwnd,
@@ -631,13 +717,15 @@ impl Dock {
 
     /// Move a janela de vidro para trás do fundo do dock.
     fn update_glass(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-        let off = self.offset();
-        let key = rect.map(|(l, t, r, b)| (l, t + off, r, b + off));
+        let key = rect.map(|(l, t, r, b)| {
+            let s = self.screen_rect(l as f32, t as f32, r as f32, b as f32, true);
+            (s.left, s.top, s.right, s.bottom)
+        });
         if key == self.glass_rect {
             return;
         }
         self.glass_rect = key;
-        let Some((l, t, r, b)) = rect else {
+        let Some((l, t, r, b)) = key else {
             unsafe {
                 let _ = ShowWindow(self.glass, SW_HIDE);
             }
@@ -651,8 +739,8 @@ impl Dock {
             let _ = SetWindowPos(
                 self.glass,
                 None,
-                self.pos.x + l,
-                self.pos.y + t + off,
+                l,
+                t,
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
@@ -737,14 +825,19 @@ impl Dock {
         }
     }
 
-    /// Mouse encostado na borda de baixo da tela, em qualquer ponto da largura (como no macOS).
+    /// Mouse encostado na borda do dock, em qualquer ponto do comprimento (como no macOS).
     fn at_edge(&self) -> bool {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return false;
         }
         let b = self.monitor_bounds;
-        pt.y >= b.bottom - 2 && pt.y < b.bottom && pt.x >= b.left && pt.x < b.right
+        let (top, bottom) = (self.pos.y, self.pos.y + self.pixmap.width() as i32);
+        match self.m.side {
+            Side::Bottom => pt.y >= b.bottom - 2 && pt.y < b.bottom && pt.x >= b.left && pt.x < b.right,
+            Side::Left => pt.x >= b.left && pt.x < b.left + 2 && pt.y >= top && pt.y < bottom,
+            Side::Right => pt.x >= b.right - 2 && pt.x < b.right && pt.y >= top && pt.y < bottom,
+        }
     }
 
     /// Cursor sobre o dock na tela: fundo, ícones ampliados ou a faixa até a borda de baixo.
@@ -763,11 +856,9 @@ impl Dock {
         };
         // Com zoom, os ícones passam do fundo: conta a altura toda da janela.
         let top = if self.hover > 0.01 { 0 } else { t };
-        let y = self.pos.y + self.offset();
-        pt.x >= self.pos.x + l
-            && pt.x < self.pos.x + r
-            && pt.y >= y + top
-            && pt.y < self.monitor_bounds.bottom
+        let (u, v) = self.logical(pt);
+        // Até a borda da tela (a janela passa dela enquanto esconde).
+        u >= l as f32 && u < r as f32 && v >= top as f32 && v < self.thick() - self.offset() as f32
     }
 
     /// Decide se o dock deve aparecer ou sumir (chamado a cada ~50 ms).
@@ -810,11 +901,14 @@ impl Dock {
         let Some((l, t, r, _)) = render::box_rect(&slots, &self.m, self.pixmap.height() as f32) else {
             return false;
         };
+        // Fundo em repouso até a borda da tela, dentro do monitor.
+        let s = self.screen_rect(l as f32, t as f32, r as f32, self.thick(), false);
+        let mb = self.monitor_bounds;
         let rect = RECT {
-            left: (self.pos.x + l).max(self.monitor_bounds.left),
-            top: self.pos.y + t,
-            right: (self.pos.x + r).min(self.monitor_bounds.right),
-            bottom: self.monitor_bounds.bottom,
+            left: s.left.max(mb.left),
+            top: s.top.max(mb.top),
+            right: s.right.min(mb.right),
+            bottom: s.bottom.min(mb.bottom),
         };
         // Percorrer as janelas custa ~75 µs; sem evento de janela desde a última vez, o
         // resultado não mudou.
@@ -840,10 +934,7 @@ impl Dock {
         let slot = slots.get(i)?;
         let (_, _, _, b) = render::box_rect(&slots, &self.m, self.pixmap.height() as f32)?;
         let top = b as f32 - self.m.pad - slot.size;
-        Some(POINT {
-            x: self.pos.x + (slot.x + slot.size / 2.0).round() as i32,
-            y: self.pos.y + self.offset() + (top - self.m.gap).round() as i32,
-        })
+        Some(self.screen_pt(slot.x + slot.size / 2.0, top - self.m.gap))
     }
 
     /// Mostra, move ou esconde o balão com o nome do ícone sob o mouse.
@@ -1056,9 +1147,8 @@ fn minimize_target(win: HWND) -> Option<RECT> {
             Some(s) => (s.x, s.size),
             None => ((l + r) as f32 / 2.0 - d.m.base / 2.0, d.m.base),
         };
-        let bottom = d.pos.y + (b as f32 - d.m.pad).round() as i32;
-        let (x, size) = (d.pos.x + x.round() as i32, size.round() as i32);
-        Some(RECT { left: x, top: bottom - size, right: x + size, bottom })
+        let bottom = b as f32 - d.m.pad;
+        Some(d.screen_rect(x, bottom - size, x + size, bottom, false))
     })
     .flatten()
 }
@@ -1217,6 +1307,21 @@ fn dispose_dock(mut dock: Dock) {
         let _ = DestroyWindow(dock.glass);
     }
     drop(dock);
+}
+
+/// Comprimento do dock e canto da janela em repouso, para o lado e a espessura `thick`.
+/// Nas laterais, o dock vai da área de trabalho para baixo (abaixo da barra do topo).
+fn frame(monitor: HMONITOR, bounds: RECT, side: Side, thick: i32) -> (i32, POINT) {
+    match side {
+        Side::Bottom => (bounds.right - bounds.left, POINT { x: bounds.left, y: bounds.bottom - thick }),
+        _ => {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let work = if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() { mi.rcWork } else { bounds };
+            let (top, bottom) = (work.top.max(bounds.top), work.bottom.min(bounds.bottom));
+            let x = if side == Side::Left { bounds.left } else { bounds.right - thick };
+            ((bottom - top).max(1), POINT { x, y: top })
+        }
+    }
 }
 
 fn mouse_x(lp: LPARAM) -> f32 {
@@ -1496,19 +1601,20 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
         let quit = HSTRING::from(crate::i18n::tr("Sair do ArcDockWin"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &quit);
 
+        // Ao lado do ícone, do lado de dentro do dock; sem ícone, no cursor.
         let (pt, align) = match anchor {
-            Some(p) => (p, TPM_CENTERALIGN),
+            Some(p) => (p, Side::current().menu_flags()),
             None => {
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                (p, TPM_LEFTALIGN)
+                (p, TPM_LEFTALIGN | TPM_BOTTOMALIGN)
             }
         };
         let _ = SetForegroundWindow(hwnd);
         MENU_OPEN.store(true, Ordering::Relaxed);
         let cmd = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | align,
             pt.x,
             pt.y,
             None,
@@ -1548,7 +1654,7 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
                 return;
             }
             MENU_MORE => {
-                apps::shell_menu(hwnd, &source, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align);
+                apps::shell_menu(hwnd, &source, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | align);
                 return;
             }
             MENU_PIN => {
@@ -1622,14 +1728,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if d.drag.busy() {
                         return None;
                     }
-                    let i = d.hit(mouse_x(lp))?;
+                    let i = d.hit(d.mouse(lp).0)?;
                     let app = d.apps.get(i).filter(|a| a.windows.len() >= 2)?;
                     Some(preview::Target { key: app.key.clone(), windows: app.windows.clone(), anchor: d.menu_anchor(i)? })
                 })
                 .flatten();
                 preview::hover(preview_target);
                 with_dock(hwnd, |d| {
-                    d.mx_target = mouse_x(lp);
+                    d.mx_target = d.mouse(lp).0;
                     // O ícone arrastado deve continuar colado ao cursor.
                     if d.drag.busy() {
                         d.mx = d.mx_target;
@@ -1646,7 +1752,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         };
                         let _ = TrackMouseEvent(&mut tme);
                     }
-                    d.drag_move(d.mx_target, mouse_y(lp));
+                    d.drag_move(d.mx_target, d.mouse(lp).1);
                     d.set_hover(1.0);
                     d.tip = true;
                     d.update_tip();
@@ -1711,6 +1817,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if d.primary {
                             taskbar::ensure_hidden();
                         }
+                        // Nas laterais o dock começa abaixo da barra do topo: ela apareceu,
+                        // sumiu ou mudou de altura.
+                        if d.m.side.vertical()
+                            && frame(d.monitor, d.monitor_bounds, d.m.side, d.pixmap.height() as i32)
+                                != (d.pixmap.width() as i32, d.pos)
+                        {
+                            d.apply_settings(false);
+                        }
                         if d.refresh_tick() || language_changed {
                             d.redraw();
                         }
@@ -1728,7 +1842,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONDOWN => {
                 hide_tip(hwnd);
-                with_dock(hwnd, |d| d.drag_down(mouse_x(lp), mouse_y(lp)));
+                with_dock(hwnd, |d| d.drag_down(d.mouse(lp).0, d.mouse(lp).1));
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
@@ -1743,12 +1857,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 // Janela minimizada: volta crescendo da miniatura.
-                if let Some((win, from)) = with_dock(hwnd, |d| d.mini_click(mouse_x(lp))).flatten() {
+                if let Some((win, from)) = with_dock(hwnd, |d| d.mini_click(d.mouse(lp).0)).flatten() {
                     minidock::restore(win, from);
                     return LRESULT(0);
                 }
                 // Pilhas da ponta (Downloads, Lixeira).
-                if let Some((source, anchor)) = with_dock(hwnd, |d| d.stack_at(d.hit(mouse_x(lp))?)).flatten() {
+                if let Some((source, anchor)) = with_dock(hwnd, |d| d.stack_at(d.hit(d.mouse(lp).0)?)).flatten() {
                     stacks::click(&source, anchor);
                     return LRESULT(0);
                 }
@@ -1757,7 +1871,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         d.redraw();
                     }
                     // get: depois do refresh o índice pode cair numa pilha.
-                    d.hit(mouse_x(lp)).and_then(|i| d.apps.get(i)).map(|a| (a.source.clone(), a.windows.clone()))
+                    d.hit(d.mouse(lp).0).and_then(|i| d.apps.get(i)).map(|a| (a.source.clone(), a.windows.clone()))
                 })
                 .flatten();
                 if let Some((source, windows)) = target {
@@ -1768,7 +1882,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_RBUTTONUP => {
                 hide_tip(hwnd);
                 preview::dismiss();
-                if let Some((source, anchor)) = with_dock(hwnd, |d| d.stack_at(d.hit(mouse_x(lp))?)).flatten() {
+                if let Some((source, anchor)) = with_dock(hwnd, |d| d.stack_at(d.hit(d.mouse(lp).0)?)).flatten() {
                     MENU_OPEN.store(true, Ordering::Relaxed);
                     stacks::context_menu(hwnd, &source, anchor);
                     MENU_OPEN.store(false, Ordering::Relaxed);
@@ -1777,7 +1891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // Botão Iniciar: o menu do Win+X, como no Windows.
                 let on_start = with_dock(hwnd, |d| {
-                    d.hit(mouse_x(lp)).and_then(|i| d.apps.get(i)).is_some_and(|a| a.source == apps::START)
+                    d.hit(d.mouse(lp).0).and_then(|i| d.apps.get(i)).is_some_and(|a| a.source == apps::START)
                 })
                 .unwrap_or(false);
                 if on_start {
@@ -1789,7 +1903,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if d.refresh() {
                         d.redraw();
                     }
-                    let i = d.hit(mouse_x(lp));
+                    let i = d.hit(d.mouse(lp).0);
                     let target = i
                         .and_then(|i| d.apps.get(i))
                         .filter(|a| a.source != apps::START)
