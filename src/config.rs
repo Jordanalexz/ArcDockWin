@@ -308,6 +308,8 @@ pub enum Module {
     /// Bateria (glifo e %) e o menu de energia: bloquear, suspender, sair, reiniciar e
     /// desligar. Sem bateria, só o botão de energia.
     Power,
+    /// Histórico da área de transferência (as últimas cópias); desligado por padrão.
+    Clipboard,
 }
 
 /// Zona da barra: a ordem dos módulos vale dentro de cada uma.
@@ -340,7 +342,7 @@ impl Zone {
 }
 
 impl Module {
-    pub const ALL: [Module; 9] = [
+    pub const ALL: [Module; 10] = [
         Module::Stats,
         Module::Clock,
         Module::Tray,
@@ -350,6 +352,7 @@ impl Module {
         Module::Desktop,
         Module::Keyboard,
         Module::Power,
+        Module::Clipboard,
     ];
 
     fn key(self) -> &'static str {
@@ -363,6 +366,7 @@ impl Module {
             Module::Desktop => "desktop",
             Module::Keyboard => "keyboard",
             Module::Power => "power",
+            Module::Clipboard => "clipboard",
         }
     }
 
@@ -378,6 +382,7 @@ impl Module {
             Module::Desktop => "Mostrar área de trabalho",
             Module::Keyboard => "Idioma do teclado",
             Module::Power => "Bateria e energia",
+            Module::Clipboard => "Histórico da área de transferência",
         }
     }
 
@@ -390,6 +395,7 @@ impl Module {
             Module::Desktop => "Área de trabalho",
             Module::Keyboard => "Teclado",
             Module::Power => "Energia",
+            Module::Clipboard => "Cópias",
             m => m.label(),
         }
     }
@@ -403,7 +409,7 @@ impl Module {
             Module::Control => (Zone::Right, 1),
             Module::Desktop => (Zone::Right, 2),
             // Depois da bandeja e antes da Central, como na barra de tarefas do Windows.
-            Module::Claude | Module::Codex | Module::Keyboard | Module::Power => (Zone::Right, 0),
+            Module::Claude | Module::Codex | Module::Keyboard | Module::Power | Module::Clipboard => (Zone::Right, 0),
         }
     }
 }
@@ -437,7 +443,7 @@ pub fn modules() -> Vec<Slot> {
         .map(|(i, m)| {
             let legacy_on = match m {
                 Module::Stats => legacy,
-                Module::Claude | Module::Codex => false,
+                Module::Claude | Module::Codex | Module::Clipboard => false,
                 _ => true,
             };
             let (zone, order, on) = parse_slot(m, get(&format!("mod.{}", m.key())).as_deref(), legacy_on);

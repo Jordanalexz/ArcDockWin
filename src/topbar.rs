@@ -156,6 +156,8 @@ enum Kind {
     Keyboard,
     /// Bateria (glifo e %) ou só o botão de energia; o clique abre o menu de energia.
     Power,
+    /// Histórico da área de transferência: o clique abre as últimas cópias.
+    Clipboard,
 }
 
 /// Glifo do botão de energia (PowerButton), no lugar da bateria quando não há uma.
@@ -583,6 +585,9 @@ impl Bar {
             Module::Desktop => {
                 self.glyph_item(&mut items, 0.0, Kind::Desktop, &[(GLYPH_DESKTOP, 1.0)]);
             }
+            Module::Clipboard => {
+                self.glyph_item(&mut items, 0.0, Kind::Clipboard, &[(crate::clipboard::GLYPH, 1.0)]);
+            }
             // Sigla do layout; sem item com um layout só (como a barra de tarefas do Windows).
             Module::Keyboard => {
                 let label: Vec<u16> = KEYBOARD.with_borrow(|k| k.encode_utf16().collect());
@@ -941,6 +946,7 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
         Kind::Usage(Provider::Claude) => ("claude", || Box::new(crate::usage::UsagePanel::new(Provider::Claude))),
         Kind::Usage(Provider::Codex) => ("codex", || Box::new(crate::usage::UsagePanel::new(Provider::Codex))),
         Kind::Power => ("power", || Box::new(crate::power::PowerPanel { battery: true })),
+        Kind::Clipboard => (crate::clipboard::KEY, || Box::new(crate::clipboard::ClipPanel::new())),
         Kind::Tray(_) | Kind::Desktop | Kind::Keyboard => return None,
     })
 }
@@ -997,6 +1003,7 @@ pub fn settings_changed() {
     update_usage();
     update_keyboard();
     update_battery();
+    crate::clipboard::set_enabled(config::module_on(Module::Clipboard));
     for_bars(|b| {
         b.relayout();
         b.redraw();
@@ -1555,6 +1562,7 @@ pub fn create() {
         SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
         update_keyboard();
         update_battery();
+        crate::clipboard::set_enabled(config::module_on(Module::Clipboard));
         crate::bluetooth::watch(hwnd);
         // Eventos de janela (foco, minimizar, mover, maximizar) relêem a cor do app.
         let hooks = [
@@ -1589,6 +1597,7 @@ pub fn destroy() {
     bars.into_iter().for_each(remove);
     AUDIO.with(|a| *a.borrow_mut() = None);
     USAGE.with(|u| *u.borrow_mut() = None);
+    crate::clipboard::set_enabled(false);
     KEYBOARD_SEEN.set((0, 0));
     KEYBOARD.with_borrow_mut(String::clear);
     MAIN.set(HWND(std::ptr::null_mut()));
