@@ -242,3 +242,5 @@ Cancelar	取消
 Salvar como:	另存為：
 Abrir e salvar arquivos no Finder	在 Finder 中開啟和儲存檔案
 Os diálogos dos apps; com Shift, fica o do Windows	應用程式的檔案對話方塊；按住 Shift 使用 Windows 的
+Abrir com {app}	以 {app} 開啟
+Arquivo na nuvem, ainda não baixado: abra para baixar.	雲端檔案，尚未下載：開啟即可下載。

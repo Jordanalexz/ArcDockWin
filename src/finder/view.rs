@@ -13,9 +13,9 @@ use crate::i18n::tr;
 use crate::panel::{Buffer, Font, Palette, TextOp, WHITE, paint, rgba};
 use crate::topbar::rounded_rect;
 
-const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+pub(super) const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
-const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+pub(super) const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 
 /// Cores próprias do Finder (o resto vem da paleta dos painéis).
 struct Colors {
@@ -129,7 +129,8 @@ pub(crate) fn draw(w: &mut Win) {
                     let text = match col {
                         Col::Name => {
                             let box_ = [x, r[1] + (ROW - SMALL) / 2.0 * s, SMALL * s, SMALL * s];
-                            let key = IconKey { path: e.path(&folder), px: (SMALL * s).round() as u32, icon_only: true };
+                            // A miniatura de verdade, pequena (fotos, vídeos, PDFs); os outros ficam com o ícone.
+                            let key = IconKey { path: e.path(&folder), px: (SMALL * s).round() as u32, want: e.want() };
                             icon_or_glyph(&mut pm, &mut body, w.icon(key), box_, e.dir, dim, clip);
                             let tx = x + (SMALL + 6.0) * s;
                             // Sem recorte: o "…" do DirectWrite só vale sem ele, e as barras
@@ -166,7 +167,7 @@ pub(crate) fn draw(w: &mut Win) {
                 if selected {
                     fill(&mut pm, [bx - 6.0 * s, by - 5.0 * s, big + 12.0 * s, big + 10.0 * s], 8.0 * s, c.soft_sel);
                 }
-                let key = IconKey { path: e.path(&folder), px: big.round() as u32, icon_only: false };
+                let key = IconKey { path: e.path(&folder), px: big.round() as u32, want: e.want() };
                 icon_or_glyph(&mut pm, &mut body, w.icon(key), [bx, by, big, big], e.dir, pal.dim, clip);
                 // Nome em até duas linhas; selecionado, numa pílula da cor de destaque.
                 let name = wide(&e.name);
@@ -522,11 +523,11 @@ fn fit_path(w: &Win, path: &str, width: f32) -> String {
     format!("\u{2026}{rest}")
 }
 
-fn op(text: &str, font: Font, rect: [f32; 4], align: DWRITE_TEXT_ALIGNMENT, color: [f32; 4], clip: Option<[f32; 4]>) -> TextOp {
+pub(super) fn op(text: &str, font: Font, rect: [f32; 4], align: DWRITE_TEXT_ALIGNMENT, color: [f32; 4], clip: Option<[f32; 4]>) -> TextOp {
     TextOp { text: wide(text), font, rect, align, color, wrap: false, clip }
 }
 
-fn fill(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4]) {
+pub(super) fn fill(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4]) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -539,7 +540,7 @@ fn fill(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4]) {
     }
 }
 
-fn stroke(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4], width: f32) {
+pub(super) fn stroke(pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4], width: f32) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }

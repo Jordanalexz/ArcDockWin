@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
     FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     GetVolumeInformationW, WIN32_FIND_DATAW,
 };
@@ -24,6 +24,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{GUID, HSTRING, PCWSTR};
 
+use super::shell::Want;
 use crate::i18n::tr;
 
 /// Um arquivo ou pasta.
@@ -39,6 +40,8 @@ pub struct Entry {
     pub modified: u64,
     pub kind: String,
     pub hidden: bool,
+    /// Arquivo de nuvem ainda não baixado (OneDrive e afins): ler o conteúdo dispara o download.
+    pub cloud: bool,
     /// Nome em UTF-16 com zero no fim, para a comparação "natural" do Windows (2 antes de 10).
     wide: Vec<u16>,
 }
@@ -46,6 +49,18 @@ pub struct Entry {
 impl Entry {
     pub fn path(&self, folder: &Path) -> PathBuf {
         folder.join(&self.file)
+    }
+
+    /// O que pedir ao Shell para desenhar o item: pasta fica com o ícone; arquivo de nuvem não
+    /// baixado, só com a miniatura que já estiver no cache; o resto, com a miniatura.
+    pub fn want(&self) -> Want {
+        if self.dir {
+            Want::Icon
+        } else if self.cloud {
+            Want::Cached
+        } else {
+            Want::Thumb
+        }
     }
 }
 
@@ -77,6 +92,7 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, u32> {
                 let custom = dir && attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0;
                 let name = if custom { display_name(&folder.join(&file)).unwrap_or_else(|| file.clone()) } else { file.clone() };
                 let ext = if dir { String::from("\\") } else { extension(&file) };
+                let remote = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_OFFLINE.0;
                 let kind = kinds.entry(ext).or_insert_with_key(|ext| type_name(ext, dir)).clone();
                 let mut wide: Vec<u16> = name.encode_utf16().collect();
                 wide.push(0);
@@ -88,6 +104,7 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, u32> {
                     modified: ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64,
                     kind,
                     hidden,
+                    cloud: !dir && attrs & remote != 0,
                     wide,
                 });
             }
@@ -562,7 +579,7 @@ mod tests {
     fn entry(name: &str, dir: bool, size: u64) -> Entry {
         let mut wide: Vec<u16> = name.encode_utf16().collect();
         wide.push(0);
-        Entry { name: name.into(), file: name.into(), dir, size, modified: 0, kind: String::new(), hidden: false, wide }
+        Entry { name: name.into(), file: name.into(), dir, size, modified: 0, kind: String::new(), hidden: false, cloud: false, wide }
     }
 
     #[test]
