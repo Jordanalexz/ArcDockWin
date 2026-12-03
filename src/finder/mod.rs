@@ -224,7 +224,9 @@ pub fn run_if_requested() -> bool {
     crate::i18n::initialize();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        // OLE, não só COM: arrastar arquivos para outros apps (DoDragDrop) e copiá-los para a
+        // área de transferência (OleSetClipboard) só funcionam com OleInitialize na thread.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
         let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID));
         // Já tem um Finder aberto: entrega a pasta a ele (uma janela nova lá) e sai.
         let _mutex = CreateMutexW(None, true, w!("ArcDockWin.Finder"));
