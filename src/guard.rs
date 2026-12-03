@@ -61,6 +61,8 @@ pub fn run_if_requested() -> bool {
     }
     // Animação nativa de minimizar desligada no meio de uma animação nossa (minimize.rs).
     crate::minimize::restore_native();
+    // Caixas de mensagem que o dock deixou transparentes para mostrar o alerta (alerts.rs).
+    crate::alerts::restore_saved();
     if let Some(code) = exit_code.filter(|&code| code != 0) {
         crate::log::line(&format!(
             "o dock {pid} terminou com código {code:#010X} após {} s",

@@ -78,6 +78,7 @@ enum Opt {
     AllMonitors,
     Autostart,
     WinKey,
+    MacAlerts,
     AutoUpdate,
 }
 
@@ -287,6 +288,10 @@ fn toggle(o: Opt) {
             config::set_win_key_launcher(!config::win_key_launcher());
             crate::winkey::config_changed();
         }
+        Opt::MacAlerts => {
+            config::set_mac_alerts(!config::mac_alerts());
+            crate::alerts::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -444,6 +449,12 @@ fn blocks(page: usize) -> Vec<Block> {
             Block::Card(vec![
                 Row::Toggle(Opt::Autostart, "Iniciar com o Windows", config::autostart()),
                 Row::Toggle(Opt::WinKey, "Tecla Windows abre o lançador", config::win_key_launcher()),
+                Row::ToggleSub(
+                    Opt::MacAlerts,
+                    "Alertas no estilo Mac",
+                    "Segure Shift para ver a caixa original",
+                    config::mac_alerts(),
+                ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),
