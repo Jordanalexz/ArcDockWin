@@ -96,8 +96,8 @@ enum Act {
     Update,
     /// Traz de novo os fixados da barra de tarefas do Windows.
     ImportPins,
-    /// Menu com o lado da tela do dock.
-    DockSide,
+    /// Lado da tela do dock.
+    Side(crate::side::Side),
     /// Módulo da barra do topo: liga/desliga, zona, sobe (-1) ou desce (+1).
     ModOn(Module),
     ModZone(Module, BarZone),
@@ -112,6 +112,8 @@ enum Row {
     Slider(Opt, &'static str, f32, String, bool),
     /// Gênio/Escala; habilitado.
     Effect(bool),
+    /// Posição do dock: Embaixo / À esquerda / À direita.
+    Side,
     Info(&'static str, String),
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
@@ -160,32 +162,6 @@ static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
 
 pub fn hwnd() -> HWND {
     HWND(HWND_OPEN.load(Ordering::Relaxed) as *mut c_void)
-}
-
-/// Menu do lado da tela do dock (embaixo, à esquerda, à direita).
-fn side_menu() {
-    use crate::side::Side;
-    let current = Side::current();
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, s) in Side::ALL.into_iter().enumerate() {
-            let flags = if s == current { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(tr(s.label())));
-        }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let owner = HWND(HWND_OPEN.load(Ordering::Relaxed) as *mut c_void);
-        let _ = SetForegroundWindow(owner);
-        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        if let Some(&s) = picked.checked_sub(1).and_then(|i| Side::ALL.get(i))
-            && s != current
-        {
-            config::set_dock_side(s.key());
-            crate::apply_settings(true);
-        }
-    }
-    with_win(|w| w.redraw());
 }
 
 fn with_win<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -370,7 +346,12 @@ fn run(act: Act) {
             crate::apps::import_taskbar_pins();
             crate::reload_pins();
         }
-        Act::DockSide => side_menu(),
+        Act::Side(side) => {
+            if side != crate::side::Side::current() {
+                config::set_dock_side(side.key());
+                crate::apply_settings(true);
+            }
+        }
         Act::Slider(..) => {}
     }
 }
@@ -406,7 +387,7 @@ fn blocks(page: usize) -> Vec<Block> {
         0 => {
             let zoom = config::magnify();
             vec![Block::Card(vec![
-                Row::Button("Posição na tela", crate::side::Side::current().label(), Act::DockSide),
+                Row::Side,
                 Row::Slider(Opt::IconSize, "Tamanho dos ícones", value(Opt::IconSize), slider_label(Opt::IconSize), true),
                 Row::Toggle(Opt::Magnify, "Ampliação ao passar o mouse", zoom),
                 Row::Slider(
@@ -638,6 +619,25 @@ impl Win {
                             text(&tr(e.label()), Font::Body, r, center, ink);
                         }
                         text(&tr("Efeito"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, if *on { pal.ink } else { pal.dim });
+                    }
+                    Row::Side => {
+                        use crate::side::Side;
+                        let (sw, sh) = (110.0 * s, 30.0 * s);
+                        let n = Side::ALL.len() as f32;
+                        let x0 = rx - n * sw;
+                        let current = Side::current();
+                        fill(&mut pm, [x0, cy - sh / 2.0, n * sw, sh], 8.0 * s, pal.control);
+                        for (i, side) in Side::ALL.into_iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = side == current;
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: Act::Side(side) });
+                            }
+                            text(&tr(side.label()), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr("Posição na tela"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
                     }
                     Row::Module(slot, up, down) => {
                         let m = slot.module;
