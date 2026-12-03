@@ -22,8 +22,8 @@ use windows::Win32::UI::Shell::{
     SIIGBF_RESIZETOFIT, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
 };
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR};
 
@@ -129,24 +129,37 @@ pub fn menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 pub enum MenuResult {
     None,
     Rename,
+    /// O item do Finder posto no topo do menu (`extra`).
+    Extra,
 }
 
-/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha.
-pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool) -> MenuResult {
+/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha. `extra`: item do
+/// próprio Finder no topo ("Adicionar aos Favoritos"), separado dos do Windows.
+pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool, extra: Option<&str>) -> MenuResult {
     let Some(cm) = context_menu(hwnd, path, names) else { return MenuResult::None };
     const FIRST: u32 = 1;
+    const LAST: u32 = 0x7FFF;
+    const EXTRA: u32 = LAST + 1;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return MenuResult::None };
         let mut flags = CMF_NORMAL | CMF_CANRENAME;
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
+        let mut at = 0;
+        if let Some(text) = extra {
+            let _ = AppendMenuW(menu, MF_STRING, EXTRA as usize, &HSTRING::from(text));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            at = 2;
+        }
         let mut result = MenuResult::None;
-        if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, flags).is_ok() {
+        if cm.QueryContextMenu(menu, at, FIRST, LAST, flags).is_ok() {
             OPEN_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as u32;
             OPEN_MENU.with(|m| *m.borrow_mut() = None);
-            if cmd >= FIRST {
+            if cmd == EXTRA {
+                result = MenuResult::Extra;
+            } else if cmd >= FIRST {
                 let id = (cmd - FIRST) as usize;
                 if verb(&cm, id).as_deref() == Some("rename") {
                     result = MenuResult::Rename;
@@ -157,6 +170,19 @@ pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended:
         }
         let _ = DestroyMenu(menu);
         result
+    }
+}
+
+/// Menu só com itens do Finder em `pt` (tela). Devolve o índice escolhido.
+pub fn simple_menu(hwnd: HWND, items: &[String], pt: POINT) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, text) in items.iter().enumerate() {
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(text.as_str()));
+        }
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        cmd.checked_sub(1)
     }
 }
 
