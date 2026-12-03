@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
+use crate::side::Side;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PtInRect};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
@@ -116,7 +117,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
 }
 
-/// O clique em `pt` foi no papel de parede, na faixa logo acima de um dock e fora dos ícones?
+/// O clique em `pt` foi no papel de parede, na faixa do lado de dentro de um dock e fora dos ícones?
 unsafe fn should_show_desktop(pt: POINT, uia: Option<&IUIAutomation>) -> bool {
     unsafe {
         let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
@@ -139,7 +140,7 @@ unsafe fn is_desktop(hwnd: HWND) -> bool {
     class == "Progman" || class == "WorkerW"
 }
 
-/// `pt` está na faixa acima de algum dock (no monitor dele), fora do vidro do dock?
+/// `pt` está na faixa do lado de dentro de algum dock (no monitor dele), fora do vidro do dock?
 unsafe fn near_dock(pt: POINT) -> bool {
     unsafe {
         // Cada dock é uma janela "ArcDockWin" cuja dona é o vidro (o fundo visível). A barra do
@@ -164,15 +165,32 @@ unsafe fn near_dock(pt: POINT) -> bool {
             }
             let screen = mi.rcMonitor;
             let scale = |v: i32| v * GetDpiForWindow(glass).max(96) as i32 / 96;
-            // Dock escondido (ocultar automaticamente: desce para fora da tela): conta o lugar
-            // onde ele aparece, colado na borda de baixo.
-            if !IsWindowVisible(dock_hwnd).as_bool() || dock.top >= screen.bottom {
-                let h = dock.bottom - dock.top;
-                dock.bottom = screen.bottom;
-                dock.top = screen.bottom - h;
+            // Dock escondido (ocultar automaticamente: sai da tela pela borda): conta o lugar
+            // onde ele aparece, colado na borda.
+            let side = crate::side::Side::current();
+            let hidden = !IsWindowVisible(dock_hwnd).as_bool();
+            let (w, h) = (dock.right - dock.left, dock.bottom - dock.top);
+            match side {
+                Side::Bottom if hidden || dock.top >= screen.bottom => {
+                    dock.bottom = screen.bottom;
+                    dock.top = screen.bottom - h;
+                }
+                Side::Left if hidden || dock.right <= screen.left => {
+                    dock.left = screen.left;
+                    dock.right = screen.left + w;
+                }
+                Side::Right if hidden || dock.left >= screen.right => {
+                    dock.right = screen.right;
+                    dock.left = screen.right - w;
+                }
+                _ => {}
             }
-            let top = dock.top;
-            let band = RECT { left: screen.left, top: top - scale(BAND), right: screen.right, bottom: screen.bottom };
+            // Faixa do lado de dentro do dock, ao longo da borda dele.
+            let band = match side {
+                Side::Bottom => RECT { left: screen.left, top: dock.top - scale(BAND), right: screen.right, bottom: screen.bottom },
+                Side::Left => RECT { left: screen.left, top: screen.top, right: dock.right + scale(BAND), bottom: screen.bottom },
+                Side::Right => RECT { left: dock.left - scale(BAND), top: screen.top, right: screen.right, bottom: screen.bottom },
+            };
             let keep_out = RECT {
                 left: dock.left - scale(DOCK_MARGIN),
                 top: dock.top - scale(DOCK_MARGIN),
