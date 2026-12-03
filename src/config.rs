@@ -177,6 +177,16 @@ pub fn set_win_key_launcher(on: bool) {
     set_flag("win_key_launcher", on);
 }
 
+/// Win+D próprio (desktop.rs): minimiza as janelas sem animação e traz de volta no segundo.
+/// Desligado, o Win+D (e o botão da mesa) é o do Windows.
+pub fn own_win_d() -> bool {
+    flag("own_win_d")
+}
+
+pub fn set_own_win_d(on: bool) {
+    set_flag("own_win_d", on);
+}
+
 /// Esconder o dock quando uma janela encosta nele.
 pub fn autohide() -> bool {
     flag("autohide")
