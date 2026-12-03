@@ -1867,6 +1867,7 @@ unsafe fn teardown() {
     banner::shutdown();
     minimize::shutdown();
     deskclick::stop();
+    finder::explorer::shutdown();
     wallpaper::shutdown();
     panel::close();
     let docks = DOCKS.with(|d| d.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());

@@ -9,6 +9,8 @@
 //!   ("Mostrar na pasta"), e a do Explorador fecha. Lixeira, Este Computador, Painel de
 //!   Controle, rede, interior de `.zip` e janelas com abas ficam no Explorador.
 //! - **Shift** segurado quando a janela aparece mantém o Explorador.
+//! - Nenhuma janela pode ficar transparente por engano: a saída do dock, o vigia (quando o
+//!   dock cai) e o começo da vigia devolvem todas ao normal (`restore_all`).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -35,9 +37,11 @@ use windows::Win32::UI::Shell::{
     SVGIO_SELECTION, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetMessageW, GetWindowLongW,
-    IsWindow, KillTimer, LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW, PostThreadMessageW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_QUIT, WM_TIMER, WS_EX_LAYERED,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, FindWindowExW, GA_ROOT, GWL_EXSTYLE,
+    GetAncestor, GetClassNameW, GetLayeredWindowAttributes, GetMessageW, GetWindowLongW, IsWindow, IsWindowVisible,
+    KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW, PostThreadMessageW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_QUIT, WM_TIMER, WS_EX_LAYERED,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -75,6 +79,7 @@ pub fn config_changed() {
         start();
     } else {
         stop();
+        restore_all();
     }
 }
 
@@ -190,12 +195,24 @@ fn stop() {
     }
 }
 
+/// Saída do dock: para a vigia e devolve todas as janelas do Explorador ao normal.
+pub fn shutdown() {
+    stop();
+    restore_all();
+}
+
+/// Nenhuma janela do Explorador fica transparente: usado na saída do dock, ao desligar a
+/// opção, pelo vigia quando o dock cai e no começo da vigia (sobras de uma queda).
+pub fn restore_all() {
+    for hwnd in cabinets() {
+        unsafe { make_visible(hwnd) };
+    }
+}
+
 /// Janela do Explorador esperando a decisão (transparente enquanto isso).
 struct Pending {
     hwnd: isize,
     since: Instant,
-    /// Estilo estendido antes de ficar transparente.
-    exstyle: i32,
     /// Último lugar lido e desde quando ele não muda.
     seen: Option<(Place, Instant)>,
 }
@@ -217,6 +234,58 @@ thread_local! {
     static TIMER: RefCell<usize> = const { RefCell::new(0) };
 }
 
+/// Janelas principais do Explorador abertas agora (visíveis ou não).
+fn cabinets() -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut prev: Option<HWND> = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("CabinetWClass"), None) } {
+        if h.is_invalid() {
+            break;
+        }
+        out.push(h);
+        prev = Some(h);
+    }
+    out
+}
+
+fn is_cabinet(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        class[..n] == *"CabinetWClass".encode_utf16().collect::<Vec<_>>()
+    }
+}
+
+/// Transparente (alfa 0). As janelas do Explorador não usam camada por conta própria.
+unsafe fn make_transparent(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+    }
+}
+
+/// Desfaz `make_transparent`, se a janela estiver assim.
+unsafe fn make_visible(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED.0 as i32 == 0 {
+            return;
+        }
+        let (mut key, mut alpha, mut flags) = (COLORREF(0), 255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        let ours = GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.contains(LWA_ALPHA)
+            && alpha == 0;
+        if ours {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as i32));
+        }
+    }
+}
+
 fn watch_thread() {
     unsafe {
         let tid = GetCurrentThreadId();
@@ -224,11 +293,23 @@ fn watch_thread() {
             return; // desligaram antes de a thread começar
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // O Windows 11 deixa uma janela do Explorador pronta e escondida, e só a mostra quando
+        // uma pasta é aberta; o aviso de "apareceu" chega depois de ela já estar na tela. Por
+        // isso as escondidas ficam transparentes desde já, e as visíveis (sobras de uma queda
+        // do dock) voltam ao normal.
+        for hwnd in cabinets() {
+            if IsWindowVisible(hwnd).as_bool() {
+                make_visible(hwnd);
+            } else {
+                make_transparent(hwnd);
+            }
+        }
+        // CREATE, DESTROY, SHOW e HIDE.
         let hook = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_HIDE,
             None,
-            Some(on_show),
+            Some(on_event),
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
@@ -241,38 +322,53 @@ fn watch_thread() {
                 DispatchMessageW(&msg);
             }
         }
-        // Desligado: nenhuma janela fica transparente.
-        for p in PENDING.take() {
-            reveal_window(&p);
-        }
         let _ = UnhookWinEvent(hook);
+        // Desligado: nenhuma janela fica transparente.
+        PENDING.take();
+        restore_all();
         CoUninitialize();
     }
 }
 
-unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     unsafe {
-        if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+        if id_object != OBJID_WINDOW.0 || id_child != 0 || !is_cabinet(hwnd) {
             return;
         }
-        let mut class = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut class) as usize;
-        if String::from_utf16_lossy(&class[..n]) != "CabinetWClass" {
-            return;
+        let key = hwnd.0 as isize;
+        match event {
+            // Janela nova, ainda escondida: já fica transparente.
+            EVENT_OBJECT_CREATE => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    make_transparent(hwnd);
+                }
+            }
+            // Escondida de novo (o Explorador reaproveita janelas): volta a ser vigiada.
+            EVENT_OBJECT_HIDE => {
+                KEPT.with_borrow_mut(|k| k.remove(&key));
+                PENDING.with_borrow_mut(|p| p.retain(|w| w.hwnd != key));
+                make_transparent(hwnd);
+            }
+            EVENT_OBJECT_SHOW => on_show(hwnd),
+            _ => {}
         }
+    }
+}
+
+unsafe fn on_show(hwnd: HWND) {
+    unsafe {
         let key = hwnd.0 as isize;
         if KEPT.with_borrow(|k| k.contains(&key)) || PENDING.with_borrow(|p| p.iter().any(|w| w.hwnd == key)) {
             return;
         }
         if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+            make_visible(hwnd);
             KEPT.with_borrow_mut(|k| k.insert(key));
             return;
         }
-        // Transparente até decidir: não pisca na tela se for para o Finder.
-        let exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle | WS_EX_LAYERED.0 as i32);
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        PENDING.with_borrow_mut(|p| p.push(Pending { hwnd: key, since: Instant::now(), exstyle, seen: None }));
+        // Transparente até decidir (se já não estava): não pisca se for para o Finder.
+        make_transparent(hwnd);
+        PENDING.with_borrow_mut(|p| p.push(Pending { hwnd: key, since: Instant::now(), seen: None }));
         TIMER.with_borrow_mut(|t| {
             if *t == 0 {
                 *t = SetTimer(None, 0, TICK, None);
@@ -283,13 +379,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
 
 /// A janela volta a aparecer como estava.
 fn reveal_window(p: &Pending) {
-    let hwnd = HWND(p.hwnd as *mut _);
-    unsafe {
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongW(hwnd, GWL_EXSTYLE, p.exstyle);
-        }
-    }
+    unsafe { make_visible(HWND(p.hwnd as *mut _)) };
 }
 
 fn tick() {
