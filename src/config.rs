@@ -195,6 +195,15 @@ pub fn set_autohide(on: bool) {
     set_flag("autohide", on);
 }
 
+/// Clicar no papel de parede logo acima do dock mostra a área de trabalho.
+pub fn desktop_click() -> bool {
+    flag("desktop_click")
+}
+
+pub fn set_desktop_click(on: bool) {
+    set_flag("desktop_click", on);
+}
+
 /// Chave antiga ("Mostrar Downloads e Lixeira"): vale como padrão das duas opções novas.
 fn stacks() -> bool {
     flag("stacks")

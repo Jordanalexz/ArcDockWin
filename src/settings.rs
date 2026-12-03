@@ -72,6 +72,7 @@ enum Opt {
     TopbarEnabled,
     DockAllMonitors,
     Previews,
+    DesktopClick,
     Anim,
     Clock24,
     ClockSeconds,
@@ -264,6 +265,10 @@ fn toggle(o: Opt) {
             config::set_window_previews(!config::window_previews());
             crate::preview::dismiss();
         }
+        Opt::DesktopClick => {
+            config::set_desktop_click(!config::desktop_click());
+            crate::deskclick::config_changed();
+        }
         Opt::Anim => {
             animcfg::set_enabled(!animcfg::enabled());
             crate::minimize::config_changed();
@@ -385,6 +390,11 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::Downloads, "Mostrar Downloads", config::show_downloads()),
                 Row::Toggle(Opt::Trash, "Mostrar Lixeira", config::show_trash()),
                 Row::Toggle(Opt::Previews, "Prévia das janelas ao passar o mouse", config::window_previews()),
+                Row::Toggle(
+                    Opt::DesktopClick,
+                    "Clicar no papel de parede perto do dock mostra a área de trabalho",
+                    config::desktop_click(),
+                ),
                 Row::Toggle(Opt::DockAllMonitors, "Mostrar Dock em todos os monitores", config::dock_all_monitors()),
             ])]
         }
