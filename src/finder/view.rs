@@ -309,7 +309,7 @@ pub(crate) fn draw(w: &mut Win) {
         texts.push(op("\u{E711}", Font::Icon, r, CENTER, pal.dim, None));
     }
 
-    // Rodapé: itens, seleção e espaço livre.
+    // Rodapé: caminho da pasta à esquerda (clique para digitar outro), itens e espaço livre à direita.
     fill(&mut pm, [g.cx, g.bottom, g.cw, g.h - g.bottom], 0.0, c.pane);
     line(&mut pm, g.cx, g.bottom, g.cw, pal.line);
     let count = if n == 1 { format!("1 {}", tr("item")) } else { format!("{n} {}", tr("itens")) };
@@ -322,7 +322,51 @@ pub(crate) fn draw(w: &mut Win) {
     if let Some(free) = w.free {
         status.push_str(&format!(", {} {}", items::format_size(free), tr("disponíveis")));
     }
-    texts.push(op(&status, Font::Small, [g.cx, g.bottom, g.cw, g.h - g.bottom], CENTER, pal.dim, None));
+    let fh = g.h - g.bottom;
+    let status_w = (w.text.measure(&wide(&status), Font::Small, 10_000.0, false).0 + 2.0 * s).min(g.cw * 0.4);
+    let status_x = g.w - 14.0 * s - status_w;
+    texts.push(op(&status, Font::Small, [status_x, g.bottom, status_w, fh], TRAIL, pal.dim, None));
+
+    // Caminho: só texto até ser clicado; editando, vira campo com borda (vermelha se não existir).
+    let ph = (fh - 6.0 * s).max(10.0 * s);
+    let field = [g.cx + 8.0 * s, g.bottom + (fh - ph) / 2.0 + 0.5 * s, (status_x - 12.0 * s - g.cx - 8.0 * s).max(0.0), ph];
+    let copy = [field[0] + field[2] - ph, field[1], ph, ph];
+    let (tx, tw) = (field[0] + 6.0 * s, (copy[0] - field[0] - 8.0 * s).max(0.0));
+    let tbox = |x: f32, width: f32| [x, g.bottom, width, fh];
+    let clip = Some([tx, g.bottom, tx + tw, g.h]);
+    match &w.path_edit {
+        Some(text) => {
+            fill(&mut pm, field, 5.0 * s, pal.control);
+            let border = if w.path_bad { [220, 60, 60, 255] } else { pal.accent };
+            stroke(&mut pm, [field[0] + 0.5, field[1] + 0.5, field[2] - 1.0, field[3] - 1.0], 5.0 * s, border, 1.5 * s);
+            let width = w.text.measure(&wide(text), Font::Small, 10_000.0, false).0;
+            // Texto maior que o campo: mostra o fim, onde está o cursor.
+            let x = if width > tw { tx + tw - width } else { tx };
+            if w.path_all && !text.is_empty() {
+                let (a, b) = (x.max(tx), (x + width).min(tx + tw));
+                fill(&mut pm, [a, field[1] + 3.0 * s, b - a, ph - 6.0 * s], 2.0 * s, [pal.accent[0], pal.accent[1], pal.accent[2], 90]);
+            } else {
+                let cx = (x + width).min(tx + tw);
+                fill(&mut pm, [cx + 1.0 * s, field[1] + 3.0 * s, 1.0 * s.max(1.0), ph - 6.0 * s], 0.0, [pal.accent[0], pal.accent[1], pal.accent[2], 255]);
+            }
+            texts.push(op(text, Font::Small, tbox(x, width + 4.0 * s), LEAD, pal.ink, clip));
+        }
+        None => {
+            if w.hot == Some(Hit::Path) {
+                fill(&mut pm, field, 5.0 * s, pal.hover);
+            }
+            let path = w.folder.to_string_lossy();
+            let shown = fit_path(w, &path, tw);
+            texts.push(op(&shown, Font::Small, tbox(tx, tw), LEAD, pal.dim, None));
+        }
+    }
+    zones.push(([field[0], g.bottom, copy[0] - field[0], fh], Hit::Path));
+    // Copiar o caminho com um clique.
+    if w.hot == Some(Hit::PathCopy) || w.pressed == Some(Hit::PathCopy) {
+        fill(&mut pm, copy, 5.0 * s, if w.pressed == Some(Hit::PathCopy) { c.segment } else { pal.hover });
+    }
+    zones.push((copy, Hit::PathCopy));
+    texts.push(op("\u{E8C8}", Font::Icon, copy, CENTER, pal.dim, None));
 
     // Barra de rolagem fina, por cima da lista.
     let max = w.max_scroll(&g);
@@ -389,6 +433,23 @@ pub(crate) fn draw(w: &mut Win) {
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;
+}
+
+/// `path` cabendo em `width`: tira pastas do começo e põe "…" (o fim é o que importa).
+fn fit_path(w: &Win, path: &str, width: f32) -> String {
+    let fits = |t: &str| w.text.measure(&wide(t), Font::Small, 10_000.0, false).0 <= width;
+    if fits(path) {
+        return path.to_string();
+    }
+    let mut rest = path;
+    while let Some(i) = rest.get(1..).and_then(|r| r.find('\\')) {
+        rest = &rest[i + 1..];
+        let t = format!("\u{2026}{rest}");
+        if fits(&t) {
+            return t;
+        }
+    }
+    format!("\u{2026}{rest}")
 }
 
 fn op(text: &str, font: Font, rect: [f32; 4], align: DWRITE_TEXT_ALIGNMENT, color: [f32; 4], clip: Option<[f32; 4]>) -> TextOp {

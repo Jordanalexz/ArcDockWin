@@ -773,7 +773,7 @@ fn encode(s: &str) -> String {
 }
 
 /// Põe `text` na área de transferência.
-fn copy_text(text: &str) {
+pub(crate) fn copy_text(text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         if OpenClipboard(None).is_err() {
