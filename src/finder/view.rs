@@ -1,14 +1,17 @@
 //! Desenho da janela do Finder: barra lateral sobre o Mica, barra de ferramentas, barra de
-//! abas, itens em ícones ou lista, rodapé. Tudo numa DIB (tiny-skia para as formas, DirectWrite para o texto).
+//! abas, itens em ícones, lista ou galeria, rodapé. Tudo numa DIB (tiny-skia para as formas, DirectWrite para o texto).
 
 use tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 
-use super::items::{self, Col};
-use super::shell::IconKey;
-use super::{BIG, CELL_H, Geo, Hit, Mode, PAD, ROW, SIDE, SMALL, Win};
+use std::path::Path;
+use std::rc::Rc;
+
+use super::items::{self, Col, Entry};
+use super::shell::{IconKey, Want};
+use super::{BIG, CELL_H, GAL_MAX, GAL_THUMB, Geo, Hit, Mode, PAD, ROW, SIDE, SMALL, Win};
 use crate::i18n::tr;
 use crate::panel::{Buffer, Font, Palette, TextOp, WHITE, paint, rgba};
 use crate::topbar::rounded_rect;
@@ -30,6 +33,8 @@ struct Colors {
     light_off: [u8; 4],
     /// Fundo da barra de abas (a aba ativa tem o fundo da janela).
     tabs: [u8; 4],
+    /// Fundo neutro do palco da Galeria.
+    stage: [u8; 4],
 }
 
 fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
@@ -45,6 +50,7 @@ fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
         thumb: if light { [0, 0, 0, 80] } else { [255, 255, 255, 90] },
         light_off: if light { [208, 208, 212, 255] } else { [84, 84, 88, 255] },
         tabs: if light { [232, 232, 236, 255] } else { [20, 20, 22, 255] },
+        stage: if light { [240, 240, 243, 255] } else { [22, 22, 24, 255] },
     }
 }
 
@@ -197,6 +203,7 @@ pub(crate) fn draw(w: &mut Win) {
                 });
             }
         }
+        Mode::Gallery => gallery(w, &g, &c, &pal, &mut pm, &mut body, &mut zones),
     }
 
     // Seleção por retângulo.
@@ -271,13 +278,14 @@ pub(crate) fn draw(w: &mut Win) {
     let sw = (200.0 * s).min(g.cw * 0.3);
     let search = [right - sw, by, sw, btn];
     let seg_w = 32.0 * s;
-    let seg = [search[0] - 12.0 * s - 2.0 * seg_w, by, 2.0 * seg_w, btn];
+    let seg = [search[0] - 12.0 * s - 3.0 * seg_w, by, 3.0 * seg_w, btn];
     let title_x = bx + 12.0 * s;
     texts.push(op(&w.title, Font::Title, [title_x, 0.0, (seg[0] - 12.0 * s - title_x).max(0.0), g.bar], LEAD, pal.ink, None));
 
-    // Ícones | Lista.
+    // Ícones | Lista | Galeria.
     fill(&mut pm, seg, 7.0 * s, pal.control);
-    for (i, (hit, glyph, mode)) in [(Hit::ViewIcons, 0xF0E2u16, Mode::Icons), (Hit::ViewList, 0xE8FD, Mode::List)].into_iter().enumerate() {
+    let views = [(Hit::ViewIcons, 0xF0E2u16, Mode::Icons), (Hit::ViewList, 0xE8FD, Mode::List), (Hit::ViewGallery, 0xE8B9, Mode::Gallery)];
+    for (i, (hit, glyph, mode)) in views.into_iter().enumerate() {
         let r = [seg[0] + i as f32 * seg_w, by, seg_w, btn];
         if w.mode == mode {
             fill(&mut pm, [r[0] + 2.0 * s, r[1] + 2.0 * s, r[2] - 4.0 * s, r[3] - 4.0 * s], 5.0 * s, c.segment);
@@ -384,9 +392,9 @@ pub(crate) fn draw(w: &mut Win) {
     zones.push((copy, Hit::PathCopy));
     texts.push(op("\u{E8C8}", Font::Icon, copy, CENTER, pal.dim, None));
 
-    // Barra de rolagem fina, por cima da lista.
+    // Barra de rolagem fina, por cima da lista (a da Galeria fica na faixa).
     let max = w.max_scroll(&g);
-    if max > 0.0 {
+    if max > 0.0 && w.mode != Mode::Gallery {
         let track = [g.w - 9.0 * s, g.first + 3.0 * s, 6.0 * s, g.bottom - g.first - 6.0 * s];
         let visible = g.bottom - g.first;
         let th = (track[3] * visible / (visible + max)).max(28.0 * s);
@@ -511,6 +519,186 @@ pub(crate) fn draw(w: &mut Win) {
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;
+}
+
+/// Galeria: o item selecionado grande no palco, a faixa de miniaturas embaixo e, à direita, o
+/// painel com os dados dele.
+fn gallery(w: &mut Win, g: &Geo, c: &Colors, pal: &Palette, pm: &mut PixmapMut, body: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>) {
+    let s = g.s;
+    let a = w.gallery(g);
+    let folder = w.folder.clone();
+    let focus = w.focus_pos().map(|p| w.entry(p).clone());
+
+    // Palco: fundo neutro, a imagem ajustada à área e o nome embaixo.
+    fill(pm, a.stage, 0.0, c.stage);
+    if let Some(e) = &focus {
+        let m = 20.0 * s;
+        let name = [a.stage[0] + m, a.stage[1] + a.stage[3] - 34.0 * s, a.stage[2] - 2.0 * m, 26.0 * s];
+        let area = [a.stage[0] + m, a.stage[1] + m, a.stage[2] - 2.0 * m, name[1] - 8.0 * s - a.stage[1] - m];
+        if area[2] > 8.0 && area[3] > 8.0 {
+            stage_image(w, e, &folder, area, pm, body, pal.dim);
+        }
+        if name[1] > a.stage[1] {
+            body.push(op(&e.name, Font::Bold, name, CENTER, pal.ink, None));
+        }
+    }
+    // Botão do painel de informações, no canto do palco.
+    let b = [a.stage[0] + a.stage[2] - 36.0 * s, a.stage[1] + 8.0 * s, 28.0 * s, 28.0 * s];
+    if a.stage[3] > b[3] + 16.0 * s {
+        if a.info.is_some() {
+            fill(pm, b, 6.0 * s, c.segment);
+        } else if w.hot == Some(Hit::GalleryInfo) {
+            fill(pm, b, 6.0 * s, pal.hover);
+        }
+        zones.push((b, Hit::GalleryInfo));
+        body.push(op("\u{E946}", Font::Icon, b, CENTER, pal.ink, None));
+    }
+
+    // Faixa: desenhada numa imagem à parte, que corta as miniaturas nas pontas.
+    let st = a.strip;
+    line(pm, st[0], st[1], st[2], pal.line);
+    if let Some(mut strip) = Pixmap::new(st[2].ceil().max(1.0) as u32, st[3].ceil().max(1.0) as u32) {
+        let mut spm = strip.as_mut();
+        let n = w.view.len();
+        let px = (GAL_THUMB * s).round();
+        // Só as miniaturas à vista são pedidas.
+        let first = ((w.scroll - PAD * s) / a.cell).floor().max(0.0) as usize;
+        let last = (((w.scroll + st[2]) / a.cell).ceil() as usize + 1).min(n);
+        for pos in first..last {
+            let r = w.item_rect(g, pos);
+            let (x, y) = (r[0] - st[0], r[1] - st[1]);
+            let e = w.entry(pos).clone();
+            if w.sel.contains(&e.file) {
+                let k = [x + 3.0 * s, y + 3.0 * s, a.cell - 6.0 * s, a.cell - 6.0 * s];
+                fill(&mut spm, k, 8.0 * s, c.soft_sel);
+                stroke(&mut spm, k, 8.0 * s, pal.accent, 2.0 * s);
+            }
+            let inner = [x + (a.cell - px) / 2.0, y + (a.cell - px) / 2.0, px, px];
+            let key = IconKey { path: e.path(&folder), px: px as u32, want: e.want() };
+            match w.icon(key) {
+                Some(img) => fit(&mut spm, &img, inner, false),
+                None => {
+                    let rect = [inner[0] + st[0], inner[1] + st[1], px, px];
+                    icon_or_glyph(pm, body, None, rect, e.dir, pal.dim, [st[0], st[1], st[0] + st[2], st[1] + st[3]]);
+                }
+            }
+        }
+        // Rolagem: um traço fino embaixo das miniaturas.
+        let max = w.max_scroll(g);
+        if max > 0.0 {
+            let track = [PAD * s, st[3] - 6.0 * s, st[2] - 2.0 * PAD * s, 3.0 * s];
+            let tw = (track[2] * st[2] / (st[2] + max)).max(28.0 * s);
+            let tx = track[0] + (w.scroll / max) * (track[2] - tw);
+            fill(&mut spm, [tx, track[1], tw, track[3]], 1.5 * s, c.thumb);
+        }
+        pm.draw_pixmap(st[0] as i32, st[1] as i32, strip.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
+
+    // Painel de informações.
+    if let Some(ir) = a.info {
+        fill(pm, ir, 0.0, c.stripe);
+        fill(pm, [ir[0], ir[1], 1.0, ir[3]], 0.0, pal.line);
+        if let Some(e) = &focus {
+            info_panel(w, e, &folder, ir, pm, body, pal);
+        }
+    }
+}
+
+/// A imagem grande do palco: a miniatura do tamanho da área (só a do selecionado); pasta,
+/// arquivo sem miniatura e arquivo de nuvem não baixado ficam com o ícone grande (este, só com o
+/// que já estiver no cache: nunca baixa). Enquanto não chega, a miniatura da faixa ampliada.
+fn stage_image(w: &mut Win, e: &Entry, folder: &Path, area: [f32; 4], pm: &mut PixmapMut, body: &mut Vec<TextOp>, dim: [f32; 4]) {
+    let path = e.path(folder);
+    // Lado pedido em degraus de 256 px: mudar o tamanho da janela não pede de novo a cada pixel.
+    let side = ((area[2].max(area[3]) / 256.0).ceil() * 256.0).clamp(256.0, GAL_MAX) as u32;
+    let icon = |w: &Win, want: Want| w.icon(IconKey { path: path.clone(), px: 256, want }).map(Rc::new);
+    let big = if e.dir || e.cloud {
+        icon(w, e.want())
+    } else {
+        match w.big(IconKey { path: path.clone(), px: side, want: Want::Large }) {
+            Some(Some(img)) => Some(img),
+            Some(None) => icon(w, Want::Icon),
+            None => None,
+        }
+    };
+    if let Some(img) = big {
+        fit(pm, &img, area, false);
+        return;
+    }
+    let small = IconKey { path: path.clone(), px: (GAL_THUMB * w.scale).round() as u32, want: e.want() };
+    match w.peek_icon(&small).flatten() {
+        Some(img) => fit(pm, &img, area, true),
+        None => icon_or_glyph(pm, body, None, area, e.dir, dim, [area[0], area[1], area[0] + area[2], area[1] + area[3]]),
+    }
+}
+
+/// Painel da Galeria: nome, tipo e os dados do item (dimensões só de imagens que não estão só
+/// na nuvem).
+fn info_panel(w: &mut Win, e: &Entry, folder: &Path, ir: [f32; 4], pm: &mut PixmapMut, body: &mut Vec<TextOp>, pal: &Palette) {
+    let s = w.scale;
+    let x = ir[0] + 16.0 * s;
+    let width = (ir[2] - 32.0 * s).max(10.0);
+    let bottom = ir[1] + ir[3];
+    let mut y = ir[1] + 16.0 * s;
+    let line_h = 18.0 * s;
+    let name = wide(&e.name);
+    let (_, nh) = w.text.measure(&name, Font::Bold, width, true);
+    let th = nh.min(3.0 * line_h).max(line_h);
+    body.push(TextOp {
+        text: name,
+        font: Font::Bold,
+        rect: [x, y, width, nh.max(line_h) + 1.0 * s],
+        align: LEAD,
+        color: pal.ink,
+        wrap: true,
+        clip: Some([x, y, x + width, (y + th + 1.0 * s).min(bottom)]),
+    });
+    y += th + 4.0 * s;
+    body.push(op(&e.kind, Font::Small, [x, y, width, line_h], LEAD, pal.dim, None));
+    y += line_h + 12.0 * s;
+    line(pm, x, y, width, pal.line);
+    y += 12.0 * s;
+    body.push(op(&tr("Informações"), Font::Bold, [x, y, width, line_h], LEAD, pal.ink, None));
+    y += line_h + 8.0 * s;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if !e.dir {
+        rows.push((tr("Tamanho"), items::format_size(e.size)));
+    }
+    let date = items::format_date(e.modified);
+    if !date.is_empty() {
+        rows.push((tr("Data de Modificação"), date));
+    }
+    if !e.dir && !e.cloud
+        && let Some((iw, ih)) = w.image_dims(&e.path(folder))
+    {
+        rows.push((tr("Dimensões"), format!("{iw} \u{00D7} {ih}")));
+    }
+    if e.cloud {
+        rows.push((tr("Na nuvem"), tr("Ainda não baixado")));
+    }
+    for (label, value) in rows {
+        if y + 38.0 * s > bottom {
+            break;
+        }
+        body.push(op(&label, Font::Small, [x, y, width, 16.0 * s], LEAD, pal.dim, None));
+        body.push(op(&value, Font::Body, [x, y + 16.0 * s, width, 20.0 * s], LEAD, pal.ink, None));
+        y += 44.0 * s;
+    }
+}
+
+/// `img` ajustada e centrada em `area`; `upscale`: pode ampliar (senão só reduz).
+fn fit(pm: &mut PixmapMut, img: &Pixmap, [x, y, w, h]: [f32; 4], upscale: bool) {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let mut k = (w / iw).min(h / ih);
+    if !upscale {
+        k = k.min(1.0);
+    }
+    if k <= 0.0 {
+        return;
+    }
+    let (dx, dy) = ((x + (w - iw * k) / 2.0).round(), (y + (h - ih * k) / 2.0).round());
+    let quality = if k < 0.5 || k > 1.0 { FilterQuality::Bicubic } else { FilterQuality::Bilinear };
+    pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..Default::default() }, Transform::from_row(k, 0.0, 0.0, k, dx, dy), None);
 }
 
 /// Barra de abas (só com duas ou mais, como no Finder): as abas dividem a largura por igual, a

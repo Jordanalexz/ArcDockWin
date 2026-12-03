@@ -356,6 +356,24 @@ pub fn request_icon(hwnd: HWND, msg: u32, key: IconKey) {
     q.ready.notify_one();
 }
 
+/// Pede a imagem grande (`Want::Large`) do palco da Galeria. As grandes da mesma janela que
+/// ainda esperam na fila saem (a seleção já passou por elas); devolve as que saíram.
+pub fn request_large(hwnd: HWND, msg: u32, key: IconKey) -> Vec<IconKey> {
+    let q = queue();
+    let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut dropped = Vec::new();
+    jobs.retain(|(h, _, k)| {
+        let old = *h == hwnd && k.want == Want::Large;
+        if old {
+            dropped.push(k.clone());
+        }
+        !old
+    });
+    jobs.push((hwnd, msg, key));
+    q.ready.notify_one();
+    dropped
+}
+
 /// Esquece os pedidos de uma janela (mudou de pasta ou fechou).
 pub fn cancel_icons(hwnd: HWND) {
     if let Some(q) = QUEUE.get() {
@@ -413,3 +431,73 @@ fn load(key: &IconKey) -> Option<Pixmap> {
 
 /// Caminhos já pedidos e ainda sem resposta (para não pedir duas vezes).
 pub type Pending = HashSet<IconKey>;
+
+// ---- Dimensões da imagem (painel da Galeria) ---------------------------------------------
+
+/// Último pedido de dimensões: só o mais novo importa (a seleção anda mais rápido que a leitura).
+struct DimsSlot {
+    job: Mutex<Option<(HWND, u32, PathBuf)>>,
+    ready: Condvar,
+}
+
+unsafe impl Send for DimsSlot {}
+unsafe impl Sync for DimsSlot {}
+
+static DIMS: OnceLock<DimsSlot> = OnceLock::new();
+
+/// Pede largura e altura da imagem `path`; a resposta chega como `msg` na janela, com um
+/// `Box<(PathBuf, Option<(u32, u32)>)>` no LPARAM. Uma thread só, criada no primeiro pedido.
+pub fn request_dims(hwnd: HWND, msg: u32, path: &Path) {
+    let slot = DIMS.get_or_init(|| {
+        std::thread::spawn(dims_worker);
+        DimsSlot { job: Mutex::new(None), ready: Condvar::new() }
+    });
+    *slot.job.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd, msg, path.to_path_buf()));
+    slot.ready.notify_one();
+}
+
+fn dims_worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let Some(slot) = DIMS.get() else { return };
+    loop {
+        let (hwnd, msg, path) = {
+            let mut job = slot.job.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(j) = job.take() {
+                    break j;
+                }
+                job = slot.ready.wait(job).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let dims = image_size(&path);
+        let done = Box::into_raw(Box::new((path, dims)));
+        if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(done as isize)) }.is_err() {
+            drop(unsafe { Box::from_raw(done) });
+        }
+    }
+}
+
+/// Largura e altura em pixels, das propriedades do Windows (lê só o cabeçalho). Só para tipos
+/// que o Windows considera imagem; o resto nem abre.
+fn image_size(path: &Path) -> Option<(u32, u32)> {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_Image_HorizontalSize, PKEY_Image_VerticalSize};
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt32;
+    use windows::Win32::UI::Shell::AssocGetPerceivedType;
+    use windows::Win32::UI::Shell::Common::{PERCEIVED, PERCEIVED_TYPE_IMAGE};
+    use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName};
+    let ext = format!(".{}", path.extension()?.to_string_lossy());
+    unsafe {
+        let mut kind = PERCEIVED::default();
+        let mut flags = 0u32;
+        AssocGetPerceivedType(&HSTRING::from(ext), &mut kind, &mut flags, None).ok()?;
+        if kind != PERCEIVED_TYPE_IMAGE {
+            return None;
+        }
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path.as_os_str()), None, GPS_DEFAULT).ok()?;
+        let w = PropVariantToUInt32(&store.GetValue(&PKEY_Image_HorizontalSize).ok()?).ok()?;
+        let h = PropVariantToUInt32(&store.GetValue(&PKEY_Image_VerticalSize).ok()?).ok()?;
+        (w > 0 && h > 0).then_some((w, h))
+    }
+}
