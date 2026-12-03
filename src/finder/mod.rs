@@ -115,6 +115,8 @@ pub(crate) enum Hit {
     /// Caminho no rodapé (clique para digitar) e o botão de copiar ao lado.
     Path,
     PathCopy,
+    /// Divisória à esquerda da coluna no cabeçalho da lista (arrastar muda a largura).
+    ColEdge(Col),
 }
 
 /// Seleção por retângulo (coordenadas do conteúdo, já com a rolagem).
@@ -179,6 +181,10 @@ pub(crate) struct Win {
     free: Option<u64>,
     /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido).
     then_select: Option<(String, bool)>,
+    /// Largura (sem escala) das colunas Data, Tamanho e Tipo da lista.
+    col_w: [f32; 3],
+    /// Arrastando a divisória à esquerda da coluna: x inicial, larguras e largura do Nome no início.
+    col_drag: Option<(Col, f32, [f32; 3], f32)>,
 }
 
 thread_local! {
@@ -443,6 +449,8 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
             typed: (String::new(), None),
             free: None,
             then_select: None,
+            col_w: items::load_columns(),
+            col_drag: None,
         };
         let rc = Rc::new(RefCell::new(win));
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
@@ -954,6 +962,10 @@ impl Win {
                 self.search_focus = true;
             } else if hit == Hit::Thumb {
                 self.thumb_drag = Some((y, self.scroll));
+            } else if let Hit::ColEdge(col) = hit {
+                let g = self.geo();
+                let name = view::list_columns(self, &g).first().map_or(0.0, |c| c.2);
+                self.col_drag = Some((col, x, self.col_w, name));
             }
             self.pressed = Some(hit);
             self.redraw();
@@ -1007,6 +1019,10 @@ impl Win {
             }
             return Some(Cmd::DragOut(self.selected()));
         }
+        if let Some((col, x0, start, name)) = self.col_drag {
+            self.drag_column(col, x - x0, start, name);
+            return None;
+        }
         if let Some((grab, start)) = self.thumb_drag {
             let g = self.geo();
             let track = g.bottom - g.first;
@@ -1047,6 +1063,37 @@ impl Win {
         None
     }
 
+    /// Divisória à esquerda de `col` arrastada `dx` px: a coluna da esquerda ganha o que esta
+    /// perde. Se a da esquerda é o Nome, ele fica com o resto. Larguras mínimas nas duas.
+    fn drag_column(&mut self, col: Col, dx: f32, start: [f32; 3], name: f32) {
+        const MIN: f32 = 50.0;
+        // Abaixo disso o Tipo sai da lista (veja `view::list_columns`).
+        const MIN_NAME: f32 = 200.0;
+        let slot = |c: Col| match c {
+            Col::Modified => Some(0),
+            Col::Size => Some(1),
+            Col::Kind => Some(2),
+            Col::Name => None,
+        };
+        let Some(i) = slot(col) else { return };
+        let g = self.geo();
+        let cols = view::list_columns(self, &g);
+        let Some(pos) = cols.iter().position(|c| c.0 == col).filter(|&p| p > 0) else { return };
+        let left = slot(cols[pos - 1].0);
+        let d = dx / g.s;
+        let low = match left {
+            Some(j) => -(start[j] - MIN),
+            None => -(name / g.s - MIN_NAME),
+        };
+        let d = d.clamp(low.min(0.0), (start[i] - MIN).max(0.0));
+        self.col_w = start;
+        self.col_w[i] = start[i] - d;
+        if let Some(j) = left {
+            self.col_w[j] = start[j] + d;
+        }
+        self.redraw();
+    }
+
     fn band_select(&mut self) {
         let Some(b) = &self.band else { return };
         let (l, r) = (b.x0.min(b.x1), b.x0.max(b.x1));
@@ -1074,6 +1121,9 @@ impl Win {
             let _ = ReleaseCapture();
         }
         self.thumb_drag = None;
+        if self.col_drag.take().is_some() {
+            items::save_columns(self.col_w);
+        }
         self.band = None;
         if let Some((_, _, file)) = self.press_item.take()
             && !key_down(VK_SHIFT.0)
@@ -1104,7 +1154,7 @@ impl Win {
             Hit::Forward => self.go_forward(),
             Hit::ViewIcons => self.set_mode(Mode::Icons),
             Hit::ViewList => self.set_mode(Mode::List),
-            Hit::Search | Hit::Thumb | Hit::Path => {}
+            Hit::Search | Hit::Thumb | Hit::Path | Hit::ColEdge(_) => {}
             Hit::PathCopy => {
                 let text = self.path_edit.clone().unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
                 crate::launcher::copy_text(&text);
@@ -1652,6 +1702,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            // Seta de redimensionar sobre as divisórias das colunas (e durante o arrasto).
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let edge = with_win(hwnd, |w| w.col_drag.is_some() || matches!(w.zone_at(pt.x as f32, pt.y as f32), Some(Hit::ColEdge(_)))).unwrap_or(false);
+                if edge {
+                    SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_SIZE => {
                 with_win(hwnd, |w| {
                     w.cancel_rename();
