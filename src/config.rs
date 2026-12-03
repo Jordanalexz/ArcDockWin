@@ -141,6 +141,33 @@ pub fn set_dock_margin(px: f32) {
     set("dock_margin", px.round().to_string());
 }
 
+/// Folga entre as janelas maximizadas e o dock no modo barra de tarefas (px, 0 a 24).
+pub fn dock_max_gap() -> f32 {
+    get("dock_max_gap").and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
+pub fn set_dock_max_gap(px: f32) {
+    set("dock_max_gap", px.round().to_string());
+}
+
+/// Cor do vidro do dock: "auto" (tema do Windows), "light", "dark" ou "accent".
+pub fn dock_glass() -> String {
+    get("dock_glass").unwrap_or_else(|| "auto".into())
+}
+
+pub fn set_dock_glass(key: &str) {
+    set("dock_glass", key.into());
+}
+
+/// Indicador de app aberto: "dot" (ponto) ou "line" (traço de ~1/3 do ícone).
+pub fn dock_indicator() -> String {
+    get("dock_indicator").unwrap_or_else(|| "dot".into())
+}
+
+pub fn set_dock_indicator(key: &str) {
+    set("dock_indicator", key.into());
+}
+
 /// Os fixados da barra de tarefas do Windows já foram trazidos para o dock (uma vez só).
 pub fn pins_imported() -> bool {
     get("pins_imported").is_some_and(|v| v == "1")

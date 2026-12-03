@@ -62,6 +62,7 @@ enum Opt {
     Padding,
     Gap,
     Margin,
+    MaxGap,
     Magnify,
     MagnifySize,
     AutoHide,
@@ -98,6 +99,9 @@ enum Act {
     ImportPins,
     /// Lado da tela do dock.
     Side(crate::side::Side),
+    /// Cor do vidro e indicador de app aberto (chave gravada nas opções).
+    Glass(&'static str),
+    Indicator(&'static str),
     /// Módulo da barra do topo: liga/desliga, zona, sobe (-1) ou desce (+1).
     ModOn(Module),
     ModZone(Module, BarZone),
@@ -114,6 +118,8 @@ enum Row {
     Effect(bool),
     /// Posição do dock: Embaixo / À esquerda / À direita.
     Side,
+    /// Segmentos: texto, (rótulo, ação) de cada um e o índice escolhido.
+    Segments(&'static str, Vec<(&'static str, Act)>, usize),
     Info(&'static str, String),
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
@@ -178,6 +184,7 @@ fn px_slider(o: Opt) -> Option<(f32, f32, fn() -> f32, fn(f32))> {
         Opt::Padding => (2.0, 24.0, config::dock_padding, config::set_dock_padding),
         Opt::Gap => (0.0, 24.0, config::icon_gap, config::set_icon_gap),
         Opt::Margin => (0.0, 32.0, config::dock_margin, config::set_dock_margin),
+        Opt::MaxGap => (0.0, 24.0, config::dock_max_gap, config::set_dock_max_gap),
         _ => return None,
     })
 }
@@ -307,7 +314,14 @@ fn toggle(o: Opt) {
                 crate::update::check_now();
             }
         }
-        Opt::IconSize | Opt::MagnifySize | Opt::Radius | Opt::Opacity | Opt::Padding | Opt::Gap | Opt::Margin => {}
+        Opt::IconSize
+        | Opt::MagnifySize
+        | Opt::Radius
+        | Opt::Opacity
+        | Opt::Padding
+        | Opt::Gap
+        | Opt::Margin
+        | Opt::MaxGap => {}
     }
 }
 
@@ -345,6 +359,14 @@ fn run(act: Act) {
         Act::ImportPins => {
             crate::apps::import_taskbar_pins();
             crate::reload_pins();
+        }
+        Act::Glass(key) => {
+            config::set_dock_glass(key);
+            crate::apply_settings(false);
+        }
+        Act::Indicator(key) => {
+            config::set_dock_indicator(key);
+            crate::apply_settings(false);
         }
         Act::Side(side) => {
             if side != crate::side::Side::current() {
@@ -415,12 +437,35 @@ fn blocks(page: usize) -> Vec<Block> {
                     slider(Opt::Gap, "Espaço entre os ícones"),
                     slider(Opt::Margin, "Distância da borda da tela"),
                 ]),
-                Block::Card(vec![Row::ToggleSub(
-                    Opt::TaskbarMode,
-                    "Modo barra de tarefas",
-                    "Dock sempre à vista; janelas maximizadas param acima dele",
-                    config::taskbar_mode(),
-                )]),
+                Block::Card(vec![
+                    {
+                        const GLASS: [(&str, &str); 4] =
+                            [("Automática", "auto"), ("Clara", "light"), ("Escura", "dark"), ("Destaque", "accent")];
+                        let now = config::dock_glass();
+                        let chosen = GLASS.iter().position(|(_, k)| *k == now).unwrap_or(0);
+                        Row::Segments("Cor do vidro", GLASS.iter().map(|&(l, k)| (l, Act::Glass(k))).collect(), chosen)
+                    },
+                    Row::Segments(
+                        "Indicador de app aberto",
+                        vec![("Ponto", Act::Indicator("dot")), ("Traço", Act::Indicator("line"))],
+                        usize::from(config::dock_indicator() == "line"),
+                    ),
+                ]),
+                Block::Card(vec![
+                    Row::ToggleSub(
+                        Opt::TaskbarMode,
+                        "Modo barra de tarefas",
+                        "Dock sempre à vista; janelas maximizadas param acima dele",
+                        config::taskbar_mode(),
+                    ),
+                    Row::Slider(
+                        Opt::MaxGap,
+                        "Folga para janelas maximizadas",
+                        value(Opt::MaxGap),
+                        slider_label(Opt::MaxGap),
+                        config::taskbar_mode(),
+                    ),
+                ]),
             ]
         }
         2 => {
@@ -619,6 +664,23 @@ impl Win {
                             text(&tr(e.label()), Font::Body, r, center, ink);
                         }
                         text(&tr("Efeito"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, if *on { pal.ink } else { pal.dim });
+                    }
+                    Row::Segments(t, segs, chosen) => {
+                        let (sw, sh) = (96.0 * s, 30.0 * s);
+                        let n = segs.len() as f32;
+                        let x0 = rx - n * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, n * sw, sh], 8.0 * s, pal.control);
+                        for (i, (label, act)) in segs.iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = i == *chosen;
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: *act });
+                            }
+                            text(&tr(label), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr(t), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
                     }
                     Row::Side => {
                         use crate::side::Side;
