@@ -408,7 +408,7 @@ pub(crate) fn draw(w: &mut Win) {
         texts.push(op(&tr(label), Font::Small, [18.0 * s, *y, SIDE * s - 30.0 * s, 22.0 * s], LEAD, pal.dim, None));
         *y += 22.0 * s;
     };
-    let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, icon: Option<&Pixmap>, hit: Hit, current: bool| {
+    let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, icon: Option<&Pixmap>, hit: Hit, eject: Option<Hit>, current: bool| {
         let r = [8.0 * s, *y, SIDE * s - 16.0 * s, row];
         if current {
             fill(pm, r, 6.0 * s, c.soft_sel);
@@ -422,7 +422,28 @@ pub(crate) fn draw(w: &mut Win) {
             Some(icon) => icon_or_glyph(pm, texts, Some(icon.clone()), [gbox[0] + 1.0 * s, *y + (row - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s], true, pal.ink, gbox),
             None => texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, gbox, CENTER, rgba(pal.accent), None)),
         }
-        texts.push(op(name, Font::Body, [r[0] + 34.0 * s, *y, r[2] - 40.0 * s, row], LEAD, pal.ink, None));
+        // Ejetar: o símbolo ⏏ desenhado (triângulo sobre um traço), na ponta da linha.
+        let mut name_w = r[2] - 40.0 * s;
+        if let Some(eject) = eject {
+            let b = [r[0] + r[2] - 26.0 * s, *y + (row - 22.0 * s) / 2.0, 22.0 * s, 22.0 * s];
+            if w.hot == Some(eject) || w.pressed == Some(eject) {
+                fill(pm, b, 5.0 * s, if w.pressed == Some(eject) { c.segment } else { pal.hover });
+            }
+            zones.push((b, eject));
+            let (cx, cy) = (b[0] + b[2] / 2.0, b[1] + b[3] / 2.0);
+            let ink = [(pal.dim[0] * 255.0) as u8, (pal.dim[1] * 255.0) as u8, (pal.dim[2] * 255.0) as u8, (pal.dim[3] * 255.0) as u8];
+            let mut tri = PathBuilder::new();
+            tri.move_to(cx, cy - 5.0 * s);
+            tri.line_to(cx + 5.0 * s, cy + 0.5 * s);
+            tri.line_to(cx - 5.0 * s, cy + 0.5 * s);
+            tri.close();
+            if let Some(p) = tri.finish() {
+                pm.fill_path(&p, &paint(ink), FillRule::Winding, Transform::identity(), None);
+            }
+            fill(pm, [cx - 5.0 * s, cy + 2.5 * s, 10.0 * s, 1.6 * s], 0.0, ink);
+            name_w -= 22.0 * s;
+        }
+        texts.push(op(name, Font::Body, [r[0] + 34.0 * s, *y, name_w, row], LEAD, pal.ink, None));
         *y += row;
     };
     section(&mut texts, &mut y, "Favoritos");
@@ -435,9 +456,9 @@ pub(crate) fn draw(w: &mut Win) {
             y += 8.0 * s;
             section(&mut texts, &mut y, "Locais");
         }
-        place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, p.icon.as_ref(), Hit::Place(i), p.path == w.folder);
+        place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, p.icon.as_ref(), Hit::Place(i), p.eject.then_some(Hit::Eject(i)), p.path == w.folder);
     }
-    place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, None, Hit::Trash, false);
+    place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, None, Hit::Trash, None, false);
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;

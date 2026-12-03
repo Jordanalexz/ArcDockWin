@@ -233,6 +233,8 @@ pub struct Place {
     pub glyph: u16,
     /// Ícone do Windows no lugar do glifo (pastas de nuvem: o mesmo da lateral do Explorador).
     pub icon: Option<tiny_skia::Pixmap>,
+    /// Unidade que dá para ejetar (CD/DVD, imagem ISO montada, pen drive, HD externo USB).
+    pub eject: bool,
 }
 
 fn known(id: &GUID) -> Option<PathBuf> {
@@ -262,11 +264,11 @@ pub fn favorites() -> Vec<Place> {
     let mut out = Vec::new();
     if let Some(home) = known(&FOLDERID_Profile) {
         let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        out.push(Place { name, path: home, glyph: 0xE80F, icon: None });
+        out.push(Place { name, path: home, glyph: 0xE80F, icon: None, eject: false });
     }
     for (id, name, glyph) in list {
         if let Some(path) = known(id).filter(|p| p.is_dir()) {
-            out.push(Place { name: tr(name), path, glyph, icon: None });
+            out.push(Place { name: tr(name), path, glyph, icon: None, eject: false });
         }
     }
     out
@@ -345,7 +347,7 @@ pub fn cloud(icon_px: i32) -> Vec<Place> {
             let name = text(&class, None).unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
             let order = dword(&class, "SortOrderIndex").unwrap_or(u32::MAX);
             let icon = crate::apps::load_icon(&path.to_string_lossy(), icon_px);
-            Some((order, Place { name, path, glyph: 0xE753, icon }))
+            Some((order, Place { name, path, glyph: 0xE753, icon, eject: false }))
         })
         .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
@@ -355,6 +357,7 @@ pub fn cloud(icon_px: i32) -> Vec<Place> {
 /// Unidades com mídia: "Disco Local (C:)", pen drives, rede.
 pub fn drives() -> Vec<Place> {
     const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOTE: u32 = 4;
     const DRIVE_CDROM: u32 = 5;
     let mut out = Vec::new();
@@ -380,15 +383,92 @@ pub fn drives() -> Vec<Place> {
             let base = if label.is_empty() { tr("Disco Local") } else { label.clone() };
             format!("{base} ({letter}:)")
         });
+        // HD externo USB o Windows trata como disco fixo; o barramento é que diz.
+        let external = kind == DRIVE_FIXED && external_bus(letter);
         let glyph = match kind {
             DRIVE_REMOVABLE => 0xE88E,
             DRIVE_REMOTE => 0xE8CE,
             DRIVE_CDROM => 0xE958,
+            _ if external => 0xE88E,
             _ => 0xEDA2,
         };
-        out.push(Place { name, path: PathBuf::from(root), glyph, icon: None });
+        let eject = matches!(kind, DRIVE_REMOVABLE | DRIVE_CDROM) || external;
+        out.push(Place { name, path: PathBuf::from(root), glyph, icon: None, eject });
     }
     out
+}
+
+/// A unidade está num barramento externo (USB, FireWire, cartão SD)?
+fn external_bus(letter: char) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::Foundation::HANDLE;
+    // Declarada à mão: a feature Win32_System_IO do crate só por esta função não compensa.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(h: HANDLE, code: u32, inb: *const c_void, inn: u32, outb: *mut c_void, outn: u32, got: *mut u32, ov: *mut c_void) -> i32;
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    unsafe {
+        // Sem pedir leitura nem escrita: só consulta, não acorda nem trava o disco.
+        let Ok(h) = CreateFileW(
+            &HSTRING::from(format!("\\\\.\\{letter}:")),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) else {
+            return false;
+        };
+        // STORAGE_PROPERTY_QUERY { StorageDeviceProperty, PropertyStandardQuery }.
+        let query = [0u32; 3];
+        // STORAGE_DEVICE_DESCRIPTOR: BusType fica no byte 28.
+        let mut desc = [0u32; 16];
+        let mut got = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            query.as_ptr() as *const c_void,
+            12,
+            desc.as_mut_ptr() as *mut c_void,
+            64,
+            &mut got,
+            std::ptr::null_mut(),
+        ) != 0;
+        let _ = CloseHandle(h);
+        // 4 FireWire, 7 USB, 0xC SD, 0xD MMC.
+        ok && got >= 32 && matches!(desc[7], 4 | 7 | 0xC | 0xD)
+    }
+}
+
+/// Ejeta a unidade `root` ("F:\\") como o "Ejetar" do Explorador: desmonta a ISO, abre a
+/// gaveta do DVD ou remove com segurança o pen drive. Numa thread: pode levar alguns segundos,
+/// e se estiver em uso o próprio Windows avisa.
+pub fn eject(root: &Path) {
+    let root = root.to_path_buf();
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let file = HSTRING::from(root.as_os_str());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: windows::core::w!("eject"),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            crate::log::line(&format!("finder: ejetar {} falhou: {e}", root.display()));
+        }
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    });
 }
 
 /// Nome da pasta para o título: o do favorito, o da unidade ou o que o Windows mostra.
