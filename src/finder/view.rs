@@ -416,12 +416,22 @@ pub(crate) fn draw(w: &mut Win) {
     }
     let mut y = g.top + 6.0 * s;
     let row = 28.0 * s;
+    // A lateral para no rodapé (no modo escolher, acima da faixa de baixo): o que não cabe
+    // inteiro fica de fora.
     let section = |texts: &mut Vec<TextOp>, y: &mut f32, label: &str| {
+        if *y + 22.0 * s > g.foot {
+            *y += 22.0 * s;
+            return;
+        }
         texts.push(op(&tr(label), Font::Small, [18.0 * s, *y, SIDE * s - 30.0 * s, 22.0 * s], LEAD, pal.dim, None));
         *y += 22.0 * s;
     };
     let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, icon: Option<&Pixmap>, hit: Hit, eject: Option<Hit>, current: bool| {
         let r = [8.0 * s, *y, SIDE * s - 16.0 * s, row];
+        if *y + row > g.foot {
+            *y += row;
+            return;
+        }
         if current {
             fill(pm, r, 6.0 * s, c.soft_sel);
         } else if w.hot == Some(hit) {
