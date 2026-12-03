@@ -1421,7 +1421,9 @@ impl Panel {
                             let hc = if sel { [1.0, 1.0, 1.0, 0.85] } else { pal.dim };
                             texts.push(mk(&it.hint, Font::Small, [right - bar - inset - hint_w, ry, hint_w, rh], DWRITE_TEXT_ALIGNMENT_TRAILING, hc));
                         }
-                        let name_r = button.map_or(content_r - hint_w, |(bx, ..)| (content_r - hint_w).min(bx - 8.0 * s));
+                        // O nome vai até a largura real da dica (curta como "agora" deixa mais espaço).
+                        let reserve = if hint_w > 0.0 { text_w(&it.hint).min(hint_w) + 12.0 * s } else { 0.0 };
+                        let name_r = button.map_or(content_r - reserve, |(bx, ..)| (content_r - reserve).min(bx - 8.0 * s));
                         let name_w = name_r - tx - gap;
                         texts.push(mk(&it.text, font, [tx + gap, ry, name_w, rh], DWRITE_TEXT_ALIGNMENT_LEADING, ink));
                     }
