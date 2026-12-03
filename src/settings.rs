@@ -79,6 +79,7 @@ enum Opt {
     Autostart,
     WinKey,
     AutoUpdate,
+    Terminal,
 }
 
 /// O que uma área clicável faz.
@@ -287,6 +288,11 @@ fn toggle(o: Opt) {
             config::set_win_key_launcher(!config::win_key_launcher());
             crate::winkey::config_changed();
         }
+        Opt::Terminal => {
+            config::set_terminal_profile(!config::terminal_profile());
+            // Mexe em arquivos do Windows Terminal: fora da thread da janela.
+            std::thread::spawn(crate::terminal::apply);
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -447,6 +453,16 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),
+            Block::Card(vec![Row::ToggleSub(
+                Opt::Terminal,
+                "Terminal no estilo Mac",
+                if crate::terminal::installed() {
+                    "Perfil padrão do Windows Terminal com o visual do Terminal do Mac"
+                } else {
+                    "Precisa do Windows Terminal instalado"
+                },
+                config::terminal_profile(),
+            )]),
             Block::Label("Sobre"),
             Block::Card(vec![
                 Row::Info("ArcDockWin", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),

@@ -168,6 +168,24 @@ pub fn set_magnify_scale(v: f32) {
     set("magnify_scale", format!("{v:.2}"));
 }
 
+/// Perfil "Terminal" no Windows Terminal (desligado por padrão).
+pub fn terminal_profile() -> bool {
+    get("terminal_profile").is_some_and(|v| v == "1")
+}
+
+pub fn set_terminal_profile(on: bool) {
+    set_flag("terminal_profile", on);
+}
+
+/// Perfil padrão do Windows Terminal antes de o nosso assumir (para devolver ao desligar).
+pub fn terminal_prev_default() -> String {
+    get("terminal_prev_default").unwrap_or_default()
+}
+
+pub fn set_terminal_prev_default(guid: &str) {
+    set("terminal_prev_default", guid.into());
+}
+
 /// Tecla Windows sozinha abre o lançador em vez do menu Iniciar.
 pub fn win_key_launcher() -> bool {
     flag("win_key_launcher")

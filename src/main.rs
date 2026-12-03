@@ -28,6 +28,7 @@ mod settings;
 mod stacks;
 mod status;
 mod taskbar;
+mod terminal;
 mod tint;
 mod tooltip;
 mod topbar;
@@ -1759,6 +1760,10 @@ fn main() -> windows::core::Result<()> {
         wallpaper::prewarm();
         minimize::init();
         winkey::config_changed();
+        // Regrava o perfil do Terminal (o caminho do PowerShell pode ter mudado).
+        if config::terminal_profile() {
+            std::thread::spawn(terminal::apply);
+        }
         launcher::preload();
         autostart();
         update::start(main_hwnd);
