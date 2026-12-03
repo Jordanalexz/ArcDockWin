@@ -24,6 +24,14 @@ fn get(key: &str) -> Option<String> {
     map.get(key).cloned()
 }
 
+/// Esquece o que foi lido: a próxima consulta relê o arquivo. Para o processo do Finder, que
+/// vê as opções mudarem nas Configurações do dock (outro processo).
+pub fn reload() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = None;
+    }
+}
+
 fn set(key: &str, value: String) {
     get(key); // carrega o arquivo antes de mexer
     let Ok(mut cache) = CACHE.lock() else { return };
@@ -194,6 +202,16 @@ pub fn finder_dialogs() -> bool {
 
 pub fn set_finder_dialogs(on: bool) {
     set_flag("finder_dialogs", on);
+}
+
+/// Pastas abertas de fora (Win+E, dock, Explorador) viram aba na janela do Finder já aberta, em
+/// vez de janela nova. Ligado por padrão, como no Finder do Mac.
+pub fn finder_tabs() -> bool {
+    flag("finder_tabs")
+}
+
+pub fn set_finder_tabs(on: bool) {
+    set_flag("finder_tabs", on);
 }
 
 /// O Finder já foi posto no dock uma vez (se o usuário tirar, não volta).

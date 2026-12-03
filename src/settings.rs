@@ -88,6 +88,7 @@ enum Opt {
     FinderFolders,
     OwnWinD,
     FinderDialogs,
+    FinderTabs,
     MacAltTab,
     MacAlerts,
     AutoUpdate,
@@ -356,6 +357,7 @@ fn toggle(o: Opt) {
             config::set_finder_dialogs(!config::finder_dialogs());
             crate::finder::dialogs::config_changed();
         }
+        Opt::FinderTabs => config::set_finder_tabs(!config::finder_tabs()),
         Opt::Terminal => {
             config::set_terminal_profile(!config::terminal_profile());
             // Mexe em arquivos do Windows Terminal: fora da thread da janela.
@@ -636,6 +638,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Abrir e salvar arquivos no Finder",
                     "Os diálogos dos apps; com Shift, fica o do Windows",
                     config::finder_dialogs(),
+                ),
+                Row::ToggleSub(
+                    Opt::FinderTabs,
+                    "Abrir pastas em abas",
+                    "Pastas abertas de fora viram aba na janela do Finder",
+                    config::finder_tabs(),
                 ),
                 Row::ToggleSub(
                     Opt::MacAltTab,

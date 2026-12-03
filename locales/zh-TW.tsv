@@ -293,6 +293,11 @@ Ocultar	隱藏
 Sair do	結束
 Adicionar aos Favoritos	加入常用項目
 Remover dos Favoritos	從常用項目移除
+Abrir em nova aba	在新分頁中開啟
+Abrir em novas abas	在新分頁中開啟
+Fechar aba	關閉分頁
+Fechar outras abas	關閉其他分頁
+Mover aba para nova janela	將分頁移至新視窗
 Salvar	儲存
 Cancelar	取消
 Salvar como:	另存為：
@@ -356,5 +361,7 @@ Deseja encerrar “{}” (PID {})?	要結束「{}」(PID {}) 嗎？
 O que não estiver salvo nesse processo será perdido.	此處理程序中未儲存的內容將會遺失。
 Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	沒有權限結束「{}」。系統或其他使用者的處理程序只能由系統管理員結束。
 Não foi possível encerrar “{}”.	無法結束「{}」。
+Abrir pastas em abas	在分頁中開啟資料夾
+Pastas abertas de fora viram aba na janela do Finder	從其他地方開啟的資料夾會成為 Finder 視窗中的分頁
 Abrir com {app}	以 {app} 開啟
 Arquivo na nuvem, ainda não baixado: abra para baixar.	雲端檔案，尚未下載：開啟即可下載。

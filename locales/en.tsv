@@ -318,6 +318,11 @@ Ocultar	Hide
 Sair do	Quit
 Adicionar aos Favoritos	Add to Favorites
 Remover dos Favoritos	Remove from Favorites
+Abrir em nova aba	Open in New Tab
+Abrir em novas abas	Open in New Tabs
+Fechar aba	Close Tab
+Fechar outras abas	Close Other Tabs
+Mover aba para nova janela	Move Tab to New Window
 Salvar	Save
 Cancelar	Cancel
 Salvar como:	Save as:
@@ -381,5 +386,7 @@ Deseja encerrar “{}” (PID {})?	Quit “{}” (PID {})?
 O que não estiver salvo nesse processo será perdido.	Any unsaved work in this process will be lost.
 Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	Not allowed to quit “{}”. System processes and processes of other users can only be quit by an administrator.
 Não foi possível encerrar “{}”.	Couldn't quit “{}”.
+Abrir pastas em abas	Open folders in tabs
+Pastas abertas de fora viram aba na janela do Finder	Folders opened from elsewhere become a tab in the Finder window
 Abrir com {app}	Open with {app}
 Arquivo na nuvem, ainda não baixado: abra para baixar.	Cloud file, not downloaded yet: open it to download.
