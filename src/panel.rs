@@ -782,6 +782,19 @@ impl Text {
         unsafe { self.dwrite.CreateTextLayout(text, self.font(font), w.max(1.0), h.max(1.0)).ok() }
     }
 
+    /// Largura e altura do texto; com `wrap`, quebrado em linhas de até `max_w`.
+    pub(crate) fn measure(&self, text: &[u16], font: Font, max_w: f32, wrap: bool) -> (f32, f32) {
+        let Some(layout) = self.layout(text, font, max_w, 10_000.0) else { return (0.0, 0.0) };
+        if wrap {
+            let _ = unsafe { layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut m) }.is_err() {
+            return (0.0, 0.0);
+        }
+        (m.widthIncludingTrailingWhitespace, m.height)
+    }
+
     /// Desenha os textos direto na DIB `memdc` (`w` × `h`).
     pub(crate) fn draw(&self, memdc: HDC, w: i32, h: i32, texts: &[TextOp]) {
         unsafe {

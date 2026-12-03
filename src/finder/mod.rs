@@ -1,0 +1,1571 @@
+//! Finder: gerenciador de arquivos no estilo do macOS.
+//!
+//! Roda num processo à parte (`arcdockwin.exe --finder [pasta]`), longe do dock: uma pasta lenta
+//! (rede, pen drive) ou uma extensão do Explorer que trave não congela o dock. Todas as janelas
+//! do Finder ficam no mesmo processo: um segundo `--finder` só entrega a pasta ao primeiro.
+//!
+//! A janela não tem barra de título do Windows: a barra de ferramentas ocupa o topo, com os
+//! três botões coloridos à esquerda, e o fundo é o Mica. A lista de arquivos, os menus de
+//! contexto, copiar/colar e a Lixeira são os do próprio Windows (Shell).
+
+mod items;
+mod shell;
+mod view;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
+
+use tiny_skia::Pixmap;
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DeleteObject, EndPaint, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, ScreenToClient,
+    SetBkColor, SetTextColor,
+};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
+
+use crate::i18n::tr;
+use crate::panel::Text;
+use items::{Col, Entry, Place};
+use shell::{IconDone, IconKey};
+
+/// Identidade das janelas do Finder na barra de tarefas e no dock.
+pub const AUMID: &str = "ArcDockWin.Finder";
+const CLASS: PCWSTR = w!("ArcDockWinFinder");
+const HOST_CLASS: PCWSTR = w!("ArcDockWinFinderHost");
+/// Marca do WM_COPYDATA com a pasta a abrir ("FIND").
+const COPY_TAG: usize = 0x4649_4E44;
+
+const WM_LISTED: u32 = WM_APP + 1;
+const WM_ICON: u32 = WM_APP + 2;
+const WM_CHANGED: u32 = WM_APP + 3;
+const WM_RENAME_END: u32 = WM_APP + 4;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_ICONS: usize = 1;
+const TIMER_CHANGED: usize = 2;
+const EDIT_ID: usize = 100;
+
+/// Medidas em px a 96 dpi.
+pub(crate) const SIDE: f32 = 200.0;
+pub(crate) const BAR: f32 = 52.0;
+pub(crate) const STATUS: f32 = 26.0;
+pub(crate) const HEADER: f32 = 26.0;
+pub(crate) const ROW: f32 = 24.0;
+pub(crate) const CELL_W: f32 = 104.0;
+pub(crate) const CELL_H: f32 = 108.0;
+pub(crate) const BIG: f32 = 64.0;
+pub(crate) const SMALL: f32 = 16.0;
+pub(crate) const PAD: f32 = 10.0;
+const MIN_W: f32 = 620.0;
+const MIN_H: f32 = 380.0;
+const START_W: f32 = 960.0;
+const START_H: f32 = 600.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Mode {
+    Icons,
+    List,
+}
+
+/// Áreas clicáveis fora da lista de itens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Hit {
+    /// 0 fechar, 1 minimizar, 2 ampliar.
+    Light(u8),
+    Back,
+    Forward,
+    ViewIcons,
+    ViewList,
+    Search,
+    SearchClear,
+    Place(usize),
+    Trash,
+    Header(Col),
+    Thumb,
+}
+
+/// Seleção por retângulo (coordenadas do conteúdo, já com a rolagem).
+struct Band {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    base: HashSet<String>,
+}
+
+pub(crate) struct Win {
+    hwnd: HWND,
+    scale: f32,
+    text: Text,
+    buf: Option<crate::panel::Buffer>,
+    folder: PathBuf,
+    title: String,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    items: Vec<Entry>,
+    /// Itens visíveis, em ordem (índices de `items`).
+    view: Vec<usize>,
+    /// Selecionados, pelo nome no disco (sobrevive à releitura da pasta).
+    sel: HashSet<String>,
+    anchor: Option<String>,
+    cursor: Option<String>,
+    mode: Mode,
+    sort: (Col, bool),
+    scroll: f32,
+    search: String,
+    search_focus: bool,
+    show_hidden: bool,
+    places: Vec<Place>,
+    drives_from: usize,
+    zones: Vec<([f32; 4], Hit)>,
+    hot: Option<Hit>,
+    pressed: Option<Hit>,
+    lights_hot: bool,
+    tracking: bool,
+    active: bool,
+    generation: u64,
+    loading: bool,
+    error: Option<String>,
+    watch: u32,
+    band: Option<Band>,
+    /// Botão apertado sobre um item: ponto e nome (vira arrastar se o mouse andar).
+    press_item: Option<(f32, f32, String)>,
+    thumb_drag: Option<(f32, f32)>,
+    rename: Option<(HWND, String)>,
+    edit_font: Option<HFONT>,
+    typed: (String, Option<Instant>),
+    free: Option<u64>,
+    /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido).
+    then_select: Option<(String, bool)>,
+}
+
+thread_local! {
+    static WINS: RefCell<HashMap<isize, Rc<RefCell<Win>>>> = RefCell::new(HashMap::new());
+    static ICONS: RefCell<HashMap<IconKey, Option<Pixmap>>> = RefCell::new(HashMap::new());
+    static PENDING: RefCell<shell::Pending> = RefCell::new(HashSet::new());
+    static EDIT_BRUSH: RefCell<Option<HBRUSH>> = const { RefCell::new(None) };
+}
+
+fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Win) -> R) -> Option<R> {
+    let rc = WINS.with(|w| w.borrow().get(&(hwnd.0 as isize)).cloned())?;
+    // try_borrow_mut: o Windows pode chamar o wndproc de novo dentro de uma chamada nossa.
+    let mut guard = rc.try_borrow_mut().ok()?;
+    Some(f(&mut guard))
+}
+
+fn lparam_xy(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32)
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+// ---- Entrada pelo processo ----------------------------------------------------------------
+
+/// `arcdockwin.exe --finder [pasta]`: abre o Finder e não sobe o dock. Devolve true se rodou.
+pub fn run_if_requested() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--finder") {
+        return false;
+    }
+    let folder = args.next().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(items::home);
+    crate::i18n::initialize();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID));
+        // Já tem um Finder aberto: entrega a pasta a ele (uma janela nova lá) e sai.
+        let _mutex = CreateMutexW(None, true, w!("ArcDockWin.Finder"));
+        if GetLastError() == ERROR_ALREADY_EXISTS && forward(&folder) {
+            return true;
+        }
+        let Ok(module) = GetModuleHandleW(None) else { return true };
+        let hinst: HINSTANCE = module.into();
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let host = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: hinst, lpszClassName: HOST_CLASS, ..Default::default() };
+        RegisterClassW(&host);
+        let _ = CreateWindowExW(WINDOW_EX_STYLE(0), HOST_CLASS, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst), None);
+        if open_window(&folder, None).is_none() {
+            return true;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+/// Abre uma janela do Finder na pasta (ou na pasta pessoal) a partir do dock.
+pub fn launch(folder: Option<&Path>) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--finder");
+    if let Some(f) = folder {
+        cmd.arg(f);
+    }
+    if let Err(e) = cmd.spawn() {
+        crate::log::line(&format!("finder: não abriu: {e}"));
+    }
+}
+
+/// Pasta cujo ícone representa o Finder no dock.
+pub fn icon_source() -> String {
+    items::home().to_string_lossy().into_owned()
+}
+
+/// Manda a pasta ao Finder que já está aberto. false se ele não respondeu.
+fn forward(folder: &Path) -> bool {
+    unsafe {
+        let Ok(host) = FindWindowExW(Some(HWND_MESSAGE), None, HOST_CLASS, None) else { return false };
+        if host.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(host, Some(&mut pid));
+        // Deixa o outro processo trazer a janela nova para a frente.
+        let _ = AllowSetForegroundWindow(pid);
+        let wide: Vec<u16> = folder.as_os_str().encode_wide_vec();
+        let data = COPYDATASTRUCT { dwData: COPY_TAG, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut c_void };
+        let mut result = 0usize;
+        SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut result))
+            .0
+            != 0
+            && result == 1
+    }
+}
+
+trait WideVec {
+    fn encode_wide_vec(&self) -> Vec<u16>;
+}
+
+impl WideVec for std::ffi::OsStr {
+    fn encode_wide_vec(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().collect()
+    }
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_COPYDATA {
+            let data = &*(lp.0 as *const COPYDATASTRUCT);
+            if data.dwData == COPY_TAG && !data.lpData.is_null() {
+                let wide = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                let folder = PathBuf::from(String::from_utf16_lossy(wide));
+                let folder = if folder.is_dir() { folder } else { items::home() };
+                return LRESULT(open_window(&folder, None).is_some() as isize);
+            }
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+// ---- Janela ---------------------------------------------------------------------------
+
+/// Cria uma janela do Finder. `near`: janela de onde veio (a nova abre um pouco deslocada).
+fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+        let (mut dpi, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+        let s = dpi as f32 / 96.0;
+        let work = mi.rcWork;
+        let ww = ((START_W * s) as i32).min(work.right - work.left - 40);
+        let wh = ((START_H * s) as i32).min(work.bottom - work.top - 40);
+        let (mut x, mut y) = ((work.left + work.right - ww) / 2, (work.top + work.bottom - wh) / 2);
+        // Em cascata a partir da janela de origem ou da última aberta.
+        let last = near.or_else(|| WINS.with(|w| w.borrow().keys().next().map(|&h| HWND(h as *mut c_void))));
+        if let Some(prev) = last {
+            let mut r = RECT::default();
+            if GetWindowRect(prev, &mut r).is_ok() && !IsIconic(prev).as_bool() {
+                let step = (28.0 * s) as i32;
+                x = (r.left + step).min(work.right - ww);
+                y = (r.top + step).min(work.bottom - wh);
+            }
+        }
+        // Sem WS_SYSMENU: o Windows não desenha os botões dele (os nossos ficam à esquerda).
+        // Minimizar, maximizar, encaixar e Alt+F4 continuam funcionando.
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        let title = HSTRING::from("Finder");
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, &title, style, x, y, ww, wh, None, None, Some(hinst), None).ok()?;
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let Ok(text) = Text::new(scale) else {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        };
+        set_window_aumid(hwnd);
+        apply_theme(hwnd);
+        let places = items::favorites();
+        let drives_from = places.len();
+        let mut all = places;
+        all.extend(items::drives());
+        let win = Win {
+            hwnd,
+            scale,
+            text,
+            buf: None,
+            folder: PathBuf::new(),
+            title: String::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            items: Vec::new(),
+            view: Vec::new(),
+            sel: HashSet::new(),
+            anchor: None,
+            cursor: None,
+            mode: Mode::Icons,
+            sort: (Col::Name, true),
+            scroll: 0.0,
+            search: String::new(),
+            search_focus: false,
+            show_hidden: false,
+            places: all,
+            drives_from,
+            zones: Vec::new(),
+            hot: None,
+            pressed: None,
+            lights_hot: false,
+            tracking: false,
+            active: true,
+            generation: 0,
+            loading: false,
+            error: None,
+            watch: 0,
+            band: None,
+            press_item: None,
+            thumb_drag: None,
+            rename: None,
+            edit_font: None,
+            typed: (String::new(), None),
+            free: None,
+            then_select: None,
+        };
+        let rc = Rc::new(RefCell::new(win));
+        WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
+        // Recalcula a moldura (sem a barra de título) antes de mostrar.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        {
+            let mut w = rc.borrow_mut();
+            w.navigate(folder.to_path_buf(), false);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        Some(hwnd)
+    }
+}
+
+/// AppUserModelID na janela: o dock agrupa as janelas do Finder num ícone só, separado das
+/// Configurações do ArcDockWin.
+fn set_window_aumid(hwnd: HWND) {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
+        let value = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(AUMID);
+        let _ = store.SetValue(&PKEY_AppUserModel_ID, &value);
+        let _ = store.Commit();
+    }
+}
+
+/// Mica na barra lateral e tema escuro conforme o sistema. Só a barra lateral fica com a
+/// moldura estendida: lá dentro o Windows desenharia transparentes os controles comuns (a
+/// caixa de renomear).
+fn apply_theme(hwnd: HWND) {
+    unsafe {
+        let dark = BOOL::from(!crate::light_theme());
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let mica = DWMSBT_MAINWINDOW;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mica as *const _ as *const c_void, 4);
+        let round = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
+        let side = (SIDE * GetDpiForWindow(hwnd).max(96) as f32 / 96.0).round() as i32;
+        let margins = MARGINS { cxLeftWidth: side, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+/// Geometria da janela (px da tela).
+pub(crate) struct Geo {
+    pub s: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Área de conteúdo: x, largura, topo (abaixo da barra) e base (acima do rodapé).
+    pub cx: f32,
+    pub cw: f32,
+    pub top: f32,
+    pub bottom: f32,
+    /// Onde começa a primeira linha (abaixo do cabeçalho na lista).
+    pub first: f32,
+}
+
+/// O que fazer depois de soltar a janela (chamadas que abrem menus ou diálogos do Windows).
+enum Cmd {
+    Menu(Vec<String>, POINT, bool),
+    Open(PathBuf),
+    Verb(&'static str, Vec<String>, bool),
+    DragOut(Vec<String>),
+    Rename(String, String),
+    NewWindow(PathBuf),
+    Trash,
+    SysCommand(u32),
+}
+
+impl Win {
+    pub(crate) fn geo(&self) -> Geo {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let s = self.scale;
+        let (w, h) = (rc.right as f32, rc.bottom as f32);
+        let cx = (SIDE * s).round();
+        let top = (BAR * s).round();
+        let bottom = h - (STATUS * s).round();
+        let first = if self.mode == Mode::List { top + (HEADER * s).round() } else { top };
+        Geo { s, w, h, cx, cw: (w - cx).max(1.0), top, bottom, first }
+    }
+
+    pub(crate) fn columns(&self, g: &Geo) -> usize {
+        let s = g.s;
+        (((g.cw - 2.0 * PAD * s) / (CELL_W * s)).floor() as usize).max(1)
+    }
+
+    /// Retângulo do item na posição `pos` da vista (coordenadas da janela, com a rolagem).
+    pub(crate) fn item_rect(&self, g: &Geo, pos: usize) -> [f32; 4] {
+        let s = g.s;
+        match self.mode {
+            Mode::List => [g.cx, g.first + pos as f32 * ROW * s - self.scroll, g.cw, ROW * s],
+            Mode::Icons => {
+                let cols = self.columns(g);
+                let cell = (g.cw - 2.0 * PAD * s) / cols as f32;
+                let (c, r) = (pos % cols, pos / cols);
+                [g.cx + PAD * s + c as f32 * cell, g.first + PAD * s + r as f32 * CELL_H * s - self.scroll, cell, CELL_H * s]
+            }
+        }
+    }
+
+    fn content_height(&self, g: &Geo) -> f32 {
+        let n = self.view.len();
+        match self.mode {
+            Mode::List => n as f32 * ROW * g.s,
+            Mode::Icons => n.div_ceil(self.columns(g)) as f32 * CELL_H * g.s + 2.0 * PAD * g.s,
+        }
+    }
+
+    pub(crate) fn max_scroll(&self, g: &Geo) -> f32 {
+        (self.content_height(g) - (g.bottom - g.first)).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let g = self.geo();
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll(&g));
+    }
+
+    /// Item sob o ponto (coordenadas da janela).
+    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        let g = self.geo();
+        if x < g.cx || x >= g.w || y < g.first || y >= g.bottom {
+            return None;
+        }
+        let s = g.s;
+        let pos = match self.mode {
+            Mode::List => ((y + self.scroll - g.first) / (ROW * s)).floor() as usize,
+            Mode::Icons => {
+                let cols = self.columns(&g);
+                let cell = (g.cw - 2.0 * PAD * s) / cols as f32;
+                let (lx, ly) = (x - g.cx - PAD * s, y + self.scroll - g.first - PAD * s);
+                if lx < 0.0 || ly < 0.0 {
+                    return None;
+                }
+                let (c, r) = ((lx / cell) as usize, (ly / (CELL_H * s)) as usize);
+                if c >= cols {
+                    return None;
+                }
+                // Só o ícone e o nome contam (o vão entre as células é fundo).
+                let cxm = lx - c as f32 * cell;
+                let inner = (cell - (BIG + 28.0) * s) / 2.0;
+                if cxm < inner || cxm > cell - inner {
+                    return None;
+                }
+                r * cols + c
+            }
+        };
+        (pos < self.view.len()).then_some(pos)
+    }
+
+    fn zone_at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.zones.iter().rev().find(|(r, _)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|z| z.1)
+    }
+
+    fn entry(&self, pos: usize) -> &Entry {
+        &self.items[self.view[pos]]
+    }
+
+    fn pos_of(&self, file: &str) -> Option<usize> {
+        self.view.iter().position(|&i| self.items[i].file == file)
+    }
+
+    /// Selecionados na ordem da vista.
+    fn selected(&self) -> Vec<String> {
+        self.view.iter().map(|&i| &self.items[i].file).filter(|f| self.sel.contains(*f)).cloned().collect()
+    }
+
+    // ---- Navegação -----------------------------------------------------------------------
+
+    fn navigate(&mut self, folder: PathBuf, history: bool) {
+        if folder == self.folder {
+            return;
+        }
+        self.cancel_rename();
+        if history && !self.folder.as_os_str().is_empty() {
+            self.back.push(std::mem::take(&mut self.folder));
+            self.forward.clear();
+        }
+        self.folder = folder;
+        self.items.clear();
+        self.view.clear();
+        self.sel.clear();
+        self.anchor = None;
+        self.cursor = None;
+        self.scroll = 0.0;
+        self.search.clear();
+        self.search_focus = false;
+        self.error = None;
+        self.title = items::folder_title(&self.folder, &self.places);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(&self.title));
+        }
+        shell::unwatch(self.watch);
+        self.watch = shell::watch(self.hwnd, &self.folder, WM_CHANGED);
+        shell::cancel_icons(self.hwnd);
+        self.reload();
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.back.pop() {
+            let cur = std::mem::take(&mut self.folder);
+            let child = child_of(&cur, &prev);
+            self.forward.push(cur);
+            self.navigate(prev, false);
+            self.then_select = child.map(|c| (c, false));
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.forward.pop() {
+            let cur = std::mem::take(&mut self.folder);
+            self.back.push(cur);
+            self.navigate(next, false);
+        }
+    }
+
+    fn go_up(&mut self) {
+        if let Some(parent) = self.folder.parent().map(Path::to_path_buf) {
+            let child = self.folder.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.navigate(parent, true);
+            self.then_select = child.map(|c| (c, false));
+        }
+    }
+
+    /// Lê a pasta de novo numa thread (a janela continua respondendo).
+    fn reload(&mut self) {
+        self.generation += 1;
+        self.loading = true;
+        let (hwnd, folder, generation) = (self.hwnd.0 as isize, self.folder.clone(), self.generation);
+        std::thread::spawn(move || {
+            let result = items::list(&folder);
+            let free = items::free_space(&folder);
+            let payload = Box::into_raw(Box::new((folder, result, free)));
+            let hwnd = HWND(hwnd as *mut c_void);
+            if unsafe { PostMessageW(Some(hwnd), WM_LISTED, WPARAM(generation as usize), LPARAM(payload as isize)) }.is_err() {
+                drop(unsafe { Box::from_raw(payload) });
+            }
+        });
+        self.redraw();
+    }
+
+    fn listed(&mut self, generation: u64, folder: PathBuf, result: Result<Vec<Entry>, u32>, free: Option<u64>) {
+        if generation != self.generation || folder != self.folder {
+            return;
+        }
+        self.loading = false;
+        self.free = free;
+        match result {
+            Ok(list) => {
+                self.items = list;
+                self.error = None;
+            }
+            Err(code) => {
+                self.items.clear();
+                self.error = Some(match code {
+                    5 => tr("Sem permissão para abrir esta pasta."),
+                    2 | 3 => tr("Esta pasta não existe mais."),
+                    _ => format!("{} ({code})", tr("Não foi possível ler esta pasta.")),
+                });
+            }
+        }
+        self.rearrange();
+        if let Some((file, rename)) = self.then_select.take()
+            && let Some(pos) = self.pos_of(&file)
+        {
+            self.sel = HashSet::from([file.clone()]);
+            self.anchor = Some(file.clone());
+            self.cursor = Some(file);
+            self.ensure_visible(pos);
+            if rename {
+                self.start_rename();
+            }
+        }
+        self.redraw();
+    }
+
+    /// Recalcula a vista (filtro, ocultos, ordem) e tira da seleção o que sumiu.
+    fn rearrange(&mut self) {
+        self.view = items::arrange(&self.items, &self.search, self.show_hidden, self.sort.0, self.sort.1);
+        let visible: HashSet<&str> = self.view.iter().map(|&i| self.items[i].file.as_str()).collect();
+        self.sel.retain(|f| visible.contains(f.as_str()));
+        if self.cursor.as_deref().is_some_and(|c| !visible.contains(c)) {
+            self.cursor = None;
+        }
+        self.clamp_scroll();
+    }
+
+    fn ensure_visible(&mut self, pos: usize) {
+        let g = self.geo();
+        let r = self.item_rect(&g, pos);
+        if r[1] < g.first {
+            self.scroll -= g.first - r[1];
+        } else if r[1] + r[3] > g.bottom {
+            self.scroll += r[1] + r[3] - g.bottom;
+        }
+        self.clamp_scroll();
+    }
+
+    /// Abre o item: pasta navega, arquivo abre no programa dele.
+    fn open_pos(&mut self, pos: usize) -> Option<Cmd> {
+        let e = self.entry(pos).clone();
+        let path = e.path(&self.folder);
+        if e.dir {
+            if key_down(VK_CONTROL.0) {
+                return Some(Cmd::NewWindow(path));
+            }
+            self.navigate(path, true);
+            None
+        } else {
+            Some(Cmd::Open(path))
+        }
+    }
+
+    // ---- Seleção e teclado ---------------------------------------------------------------
+
+    fn select_to(&mut self, pos: usize, extend: bool) {
+        let file = self.entry(pos).file.clone();
+        if extend && let Some(a) = self.anchor.as_deref().and_then(|a| self.pos_of(a)) {
+            let (lo, hi) = (a.min(pos), a.max(pos));
+            self.sel = (lo..=hi).map(|p| self.entry(p).file.clone()).collect();
+        } else {
+            self.sel = HashSet::from([file.clone()]);
+            self.anchor = Some(file.clone());
+        }
+        self.cursor = Some(file);
+        self.ensure_visible(pos);
+    }
+
+    fn arrow(&mut self, vk: u16, shift: bool) {
+        if self.view.is_empty() {
+            return;
+        }
+        let n = self.view.len() as isize;
+        let cur = self.cursor.as_deref().and_then(|c| self.pos_of(c));
+        let g = self.geo();
+        let cols = if self.mode == Mode::Icons { self.columns(&g) as isize } else { 1 };
+        let page = (((g.bottom - g.first) / (if self.mode == Mode::List { ROW } else { CELL_H } * g.s)).floor() as isize).max(1) * cols;
+        let next = match cur {
+            None if vk == VK_END.0 => n - 1,
+            None => 0,
+            Some(c) => {
+                let c = c as isize;
+                match vk {
+                    v if v == VK_UP.0 => c - cols,
+                    v if v == VK_DOWN.0 => c + cols,
+                    v if v == VK_LEFT.0 && cols > 1 => c - 1,
+                    v if v == VK_RIGHT.0 && cols > 1 => c + 1,
+                    v if v == VK_HOME.0 => 0,
+                    v if v == VK_END.0 => n - 1,
+                    v if v == VK_PRIOR.0 => c - page,
+                    v if v == VK_NEXT.0 => c + page,
+                    _ => c,
+                }
+            }
+        };
+        self.select_to(next.clamp(0, n - 1) as usize, shift);
+    }
+
+    /// Digitar o começo do nome pula para o item (como no Finder e no Explorador).
+    fn type_ahead(&mut self, c: char) {
+        let now = Instant::now();
+        if self.typed.1.is_none_or(|t| now.duration_since(t).as_millis() > 900) {
+            self.typed.0.clear();
+        }
+        self.typed.0.extend(c.to_lowercase());
+        self.typed.1 = Some(now);
+        let prefix = self.typed.0.clone();
+        if let Some(pos) = self.view.iter().position(|&i| self.items[i].name.to_lowercase().starts_with(&prefix)) {
+            self.select_to(pos, false);
+        }
+    }
+
+    // ---- Renomear ------------------------------------------------------------------------
+
+    fn start_rename(&mut self) {
+        self.cancel_rename();
+        let names = self.selected();
+        let [file] = &names[..] else { return };
+        let Some(pos) = self.pos_of(file) else { return };
+        self.ensure_visible(pos);
+        self.redraw();
+        let g = self.geo();
+        let s = g.s;
+        let r = self.item_rect(&g, pos);
+        let (x, y, w, h) = match self.mode {
+            Mode::List => {
+                let x = r[0] + (12.0 + SMALL + 6.0) * s;
+                (x, r[1] + 1.0 * s, (view::name_width(self, &g) - (SMALL + 10.0) * s).max(80.0 * s), r[3] - 2.0 * s)
+            }
+            Mode::Icons => (r[0] + 2.0 * s, r[1] + (BIG + 12.0) * s, r[2] - 4.0 * s, 22.0 * s),
+        };
+        unsafe {
+            let Ok(edit) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                &HSTRING::from(file.as_str()),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                x as i32,
+                y as i32,
+                w as i32,
+                h as i32,
+                Some(self.hwnd),
+                Some(HMENU(EDIT_ID as *mut c_void)),
+                None,
+                None,
+            ) else {
+                return;
+            };
+            let font = *self.edit_font.get_or_insert_with(|| {
+                CreateFontW(
+                    -(13.0 * s).round() as i32,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH.0 as u32,
+                    w!("Segoe UI"),
+                )
+            });
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            // Seleciona o nome sem a extensão, como o Finder.
+            let entry = &self.items[self.view[pos]];
+            let stem = if entry.dir { file.encode_utf16().count() } else { Path::new(file).file_stem().map(|s| s.to_string_lossy().encode_utf16().count()).unwrap_or(0) };
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+            let _ = SetWindowSubclass(edit, Some(edit_proc), 1, self.hwnd.0 as usize);
+            let _ = SetFocus(Some(edit));
+            self.rename = Some((edit, file.clone()));
+        }
+    }
+
+    fn cancel_rename(&mut self) {
+        if let Some((edit, _)) = self.rename.take() {
+            unsafe {
+                let _ = DestroyWindow(edit);
+            }
+        }
+    }
+
+    /// Fecha a caixa do nome; devolve (antigo, novo) se é para renomear.
+    fn end_rename(&mut self, commit: bool) -> Option<(String, String)> {
+        let (edit, old) = self.rename.take()?;
+        let new = unsafe {
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(edit, &mut buf) as usize;
+            let _ = DestroyWindow(edit);
+            let _ = SetFocus(Some(self.hwnd));
+            String::from_utf16_lossy(&buf[..n]).trim().to_string()
+        };
+        (commit && !new.is_empty() && new != old).then_some((old, new))
+    }
+
+    // ---- Desenho ---------------------------------------------------------------------------
+
+    pub(crate) fn redraw(&mut self) {
+        view::draw(self);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Ícone pronto do cache, ou pede (a resposta chega como WM_ICON).
+    pub(crate) fn icon(&self, key: IconKey) -> Option<Pixmap> {
+        if let Some(found) = ICONS.with_borrow(|c| c.get(&key).cloned()) {
+            return found;
+        }
+        let new = PENDING.with_borrow_mut(|p| p.insert(key.clone()));
+        if new {
+            shell::request_icon(self.hwnd, WM_ICON, key);
+        }
+        None
+    }
+
+    // ---- Mouse ---------------------------------------------------------------------------
+
+    fn mouse_down(&mut self, x: f32, y: f32) -> Option<Cmd> {
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        self.cancel_rename();
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        if let Some(hit) = self.zone_at(x, y) {
+            if hit == Hit::Search {
+                self.search_focus = true;
+            } else if hit == Hit::Thumb {
+                self.thumb_drag = Some((y, self.scroll));
+            }
+            self.pressed = Some(hit);
+            self.redraw();
+            return None;
+        }
+        self.search_focus = false;
+        let g = self.geo();
+        if x < g.cx || y < g.top || y >= g.bottom {
+            self.redraw();
+            return None;
+        }
+        match self.item_at(x, y) {
+            Some(pos) => {
+                let file = self.entry(pos).file.clone();
+                if ctrl {
+                    if !self.sel.remove(&file) {
+                        self.sel.insert(file.clone());
+                    }
+                    self.anchor = Some(file.clone());
+                    self.cursor = Some(file);
+                } else if shift {
+                    self.select_to(pos, true);
+                } else {
+                    if !self.sel.contains(&file) {
+                        self.sel = HashSet::from([file.clone()]);
+                    }
+                    self.anchor = Some(file.clone());
+                    self.cursor = Some(file.clone());
+                    self.press_item = Some((x, y, file));
+                }
+            }
+            None => {
+                if !ctrl {
+                    self.sel.clear();
+                }
+                let base = self.sel.clone();
+                self.band = Some(Band { x0: x, y0: y + self.scroll, x1: x, y1: y + self.scroll, base });
+            }
+        }
+        self.redraw();
+        None
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) -> Option<Cmd> {
+        if let Some((px, py, _)) = &self.press_item
+            && ((x - px).abs() > 5.0 || (y - py).abs() > 5.0)
+        {
+            self.press_item = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            return Some(Cmd::DragOut(self.selected()));
+        }
+        if let Some((grab, start)) = self.thumb_drag {
+            let g = self.geo();
+            let track = g.bottom - g.first;
+            let content = self.content_height(&g);
+            if content > track {
+                self.scroll = start + (y - grab) * content / track;
+                self.clamp_scroll();
+                self.redraw();
+            }
+            return None;
+        }
+        if self.band.is_some() {
+            let g = self.geo();
+            // Arrastar além da borda rola a lista.
+            if y < g.first {
+                self.scroll -= (g.first - y).min(40.0);
+            } else if y > g.bottom {
+                self.scroll += (y - g.bottom).min(40.0);
+            }
+            self.clamp_scroll();
+            let scroll = self.scroll;
+            if let Some(b) = &mut self.band {
+                b.x1 = x.clamp(g.cx, g.w);
+                b.y1 = y.clamp(g.first, g.bottom) + scroll;
+            }
+            self.band_select();
+            self.redraw();
+            return None;
+        }
+        let hot = self.zone_at(x, y);
+        let s = self.scale;
+        let lights = x < (20.0 + 3.0 * 12.0 + 2.0 * 8.0 + 6.0) * s && y < BAR * s;
+        if hot != self.hot || lights != self.lights_hot {
+            self.hot = hot;
+            self.lights_hot = lights;
+            self.redraw();
+        }
+        None
+    }
+
+    fn band_select(&mut self) {
+        let Some(b) = &self.band else { return };
+        let (l, r) = (b.x0.min(b.x1), b.x0.max(b.x1));
+        let (t, bo) = (b.y0.min(b.y1), b.y0.max(b.y1));
+        let mut sel = b.base.clone();
+        let g = self.geo();
+        for pos in 0..self.view.len() {
+            let mut rc = self.item_rect(&g, pos);
+            rc[1] += self.scroll;
+            if self.mode == Mode::Icons {
+                // Só o miolo da célula (ícone e nome).
+                let inner = (rc[2] - (BIG + 16.0) * g.s) / 2.0;
+                rc[0] += inner;
+                rc[2] -= 2.0 * inner;
+            }
+            if rc[0] < r && rc[0] + rc[2] > l && rc[1] < bo && rc[1] + rc[3] > t {
+                sel.insert(self.entry(pos).file.clone());
+            }
+        }
+        self.sel = sel;
+    }
+
+    fn mouse_up(&mut self, x: f32, y: f32) -> Option<Cmd> {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.thumb_drag = None;
+        self.band = None;
+        if let Some((_, _, file)) = self.press_item.take()
+            && !key_down(VK_SHIFT.0)
+        {
+            // Clique simples num item já selecionado entre vários: fica só ele.
+            self.sel = HashSet::from([file]);
+        }
+        let pressed = self.pressed.take();
+        let mut cmd = None;
+        if let Some(hit) = pressed
+            && self.zone_at(x, y) == Some(hit)
+        {
+            cmd = self.act(hit);
+        }
+        self.redraw();
+        cmd
+    }
+
+    fn act(&mut self, hit: Hit) -> Option<Cmd> {
+        match hit {
+            Hit::Light(0) => return Some(Cmd::SysCommand(SC_CLOSE)),
+            Hit::Light(1) => return Some(Cmd::SysCommand(SC_MINIMIZE)),
+            Hit::Light(_) => {
+                let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+                return Some(Cmd::SysCommand(if zoomed { SC_RESTORE } else { SC_MAXIMIZE }));
+            }
+            Hit::Back => self.go_back(),
+            Hit::Forward => self.go_forward(),
+            Hit::ViewIcons => self.set_mode(Mode::Icons),
+            Hit::ViewList => self.set_mode(Mode::List),
+            Hit::Search | Hit::Thumb => {}
+            Hit::SearchClear => {
+                self.search.clear();
+                self.rearrange();
+            }
+            Hit::Place(i) => {
+                if let Some(p) = self.places.get(i) {
+                    let path = p.path.clone();
+                    self.navigate(path, true);
+                }
+            }
+            Hit::Trash => return Some(Cmd::Trash),
+            Hit::Header(col) => {
+                if self.sort.0 == col {
+                    self.sort.1 = !self.sort.1;
+                } else {
+                    // Data e tamanho começam do maior, como no Finder.
+                    self.sort = (col, !matches!(col, Col::Modified | Col::Size));
+                }
+                self.rearrange();
+            }
+        }
+        None
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
+            self.cancel_rename();
+            self.mode = mode;
+            self.scroll = 0.0;
+            if let Some(pos) = self.cursor.as_deref().and_then(|c| self.pos_of(c)) {
+                self.ensure_visible(pos);
+            }
+        }
+    }
+
+    fn key(&mut self, vk: u16) -> Option<Cmd> {
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        if self.search_focus {
+            if vk == VK_ESCAPE.0 {
+                self.search.clear();
+                self.search_focus = false;
+                self.rearrange();
+            } else if vk == VK_RETURN.0 || vk == VK_DOWN.0 {
+                self.search_focus = false;
+                if !self.view.is_empty() {
+                    self.select_to(0, false);
+                }
+            }
+            self.redraw();
+            return None;
+        }
+        let names = self.selected();
+        let cmd = match vk {
+            v if ctrl && v == b'A' as u16 => {
+                self.sel = self.view.iter().map(|&i| self.items[i].file.clone()).collect();
+                None
+            }
+            v if ctrl && v == b'C' as u16 && !names.is_empty() => Some(Cmd::Verb("copy", names, false)),
+            v if ctrl && v == b'X' as u16 && !names.is_empty() => Some(Cmd::Verb("cut", names, false)),
+            v if ctrl && v == b'V' as u16 => Some(Cmd::Verb("paste", Vec::new(), false)),
+            v if ctrl && shift && v == b'N' as u16 => {
+                if let Some(name) = shell::new_folder(&self.folder) {
+                    self.then_select = Some((name, true));
+                    self.reload();
+                }
+                None
+            }
+            v if ctrl && v == b'N' as u16 => Some(Cmd::NewWindow(self.folder.clone())),
+            v if ctrl && v == b'W' as u16 => Some(Cmd::SysCommand(SC_CLOSE)),
+            v if ctrl && v == b'F' as u16 => {
+                self.search_focus = true;
+                None
+            }
+            v if ctrl && v == b'1' as u16 => {
+                self.set_mode(Mode::Icons);
+                None
+            }
+            v if ctrl && v == b'2' as u16 => {
+                self.set_mode(Mode::List);
+                None
+            }
+            v if ctrl && v == b'R' as u16 || v == VK_F5.0 => {
+                self.reload();
+                None
+            }
+            // Ctrl+Shift+. mostra ou esconde os ocultos (o atalho do Finder).
+            0xBE if ctrl && shift => {
+                self.show_hidden = !self.show_hidden;
+                self.rearrange();
+                None
+            }
+            v if ctrl && v == VK_UP.0 => {
+                self.go_up();
+                None
+            }
+            v if ctrl && v == VK_DOWN.0 => self.cursor.as_deref().and_then(|c| self.pos_of(c)).and_then(|p| self.open_pos(p)),
+            v if v == VK_F2.0 => {
+                self.start_rename();
+                None
+            }
+            v if v == VK_DELETE.0 && !names.is_empty() => Some(Cmd::Verb("delete", names, shift)),
+            v if v == VK_RETURN.0 => {
+                let poss: Vec<usize> = names.iter().filter_map(|f| self.pos_of(f)).collect();
+                match poss[..] {
+                    [one] => self.open_pos(one),
+                    _ => {
+                        for p in poss {
+                            let e = self.entry(p);
+                            if !e.dir {
+                                shell::open(self.hwnd, &e.path(&self.folder));
+                            }
+                        }
+                        None
+                    }
+                }
+            }
+            v if v == VK_BACK.0 => {
+                self.go_back();
+                None
+            }
+            v if [VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0, VK_PRIOR.0, VK_NEXT.0].contains(&v) => {
+                self.arrow(v, shift);
+                None
+            }
+            v if v == VK_ESCAPE.0 => {
+                self.sel.clear();
+                None
+            }
+            _ => return None,
+        };
+        self.redraw();
+        cmd
+    }
+
+    fn char(&mut self, c: char) {
+        if self.search_focus {
+            if c == '\u{8}' {
+                self.search.pop();
+            } else if !c.is_control() {
+                self.search.push(c);
+            }
+            self.scroll = 0.0;
+            self.rearrange();
+        } else if !c.is_control() && !key_down(VK_CONTROL.0) {
+            self.type_ahead(c);
+        }
+        self.redraw();
+    }
+}
+
+/// Nome do filho direto de `parent` que leva a `path` (para selecionar ao voltar).
+fn child_of(path: &Path, parent: &Path) -> Option<String> {
+    let rest = path.strip_prefix(parent).ok()?;
+    rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned())
+}
+
+/// Executa o que precisa da janela solta (menus, diálogos e arrastar rodam laços próprios).
+fn run(hwnd: HWND, cmd: Cmd) {
+    let Some(folder) = with_win(hwnd, |w| w.folder.clone()) else { return };
+    match cmd {
+        Cmd::Menu(names, pt, extended) => {
+            if let shell::MenuResult::Rename = shell::show_menu(hwnd, &folder, &names, pt, extended) {
+                with_win(hwnd, |w| w.start_rename());
+            }
+        }
+        Cmd::Open(path) => shell::open(hwnd, &path),
+        Cmd::Verb(verb, names, shift) => shell::run_verb(hwnd, &folder, &names, verb, shift),
+        Cmd::DragOut(names) => shell::drag_out(hwnd, &folder, &names),
+        Cmd::Rename(old, new) => {
+            if let Some(name) = shell::rename(hwnd, &folder, &old, &new) {
+                with_win(hwnd, |w| {
+                    w.then_select = Some((name, false));
+                    w.reload();
+                });
+            }
+        }
+        Cmd::NewWindow(path) => {
+            open_window(&path, Some(hwnd));
+        }
+        Cmd::Trash => unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                Some(hwnd),
+                w!("open"),
+                w!("shell:RecycleBinFolder"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        },
+        Cmd::SysCommand(sc) => unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
+        },
+    }
+    with_win(hwnd, |w| w.redraw());
+}
+
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, parent: usize) -> LRESULT {
+    unsafe {
+        let parent = HWND(parent as *mut c_void);
+        match msg {
+            WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
+            WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+                let _ = PostMessageW(Some(parent), WM_RENAME_END, WPARAM(1), LPARAM(0));
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                let _ = PostMessageW(Some(parent), WM_RENAME_END, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            // Sem o "bip" do Enter e do Esc.
+            WM_CHAR if wp.0 == 13 || wp.0 == 27 => return LRESULT(0),
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+/// Espessura da borda de redimensionar (lados e topo).
+fn frame(hwnd: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if let Some(r) = shell::menu_msg(msg, wp, lp) {
+            return r;
+        }
+        match msg {
+            // Sem barra de título: a área cliente sobe até o topo. Maximizada, desconta a borda
+            // que fica para fora da tela.
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                params.rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    params.rgrc[0].top += frame(hwnd);
+                }
+                r
+            }
+            WM_NCHITTEST => {
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                if r.0 as u32 != HTCLIENT {
+                    return r;
+                }
+                let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let (x, y) = (pt.x as f32, pt.y as f32);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if !IsZoomed(hwnd).as_bool() && pt.y < frame(hwnd) {
+                    let corner = frame(hwnd) * 2;
+                    return LRESULT(if pt.x < corner {
+                        HTTOPLEFT
+                    } else if pt.x > rc.right - corner {
+                        HTTOPRIGHT
+                    } else {
+                        HTTOP
+                    } as isize);
+                }
+                let caption = with_win(hwnd, |w| y < BAR * w.scale && w.zone_at(x, y).is_none()).unwrap_or(false);
+                LRESULT(if caption { HTCAPTION } else { HTCLIENT } as isize)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc: HDC = BeginPaint(hwnd, &mut ps);
+                with_win(hwnd, |w| {
+                    if let Some(b) = &w.buf {
+                        let _ = BitBlt(hdc, 0, 0, b.w, b.h, Some(b.memdc), 0, 0, SRCCOPY);
+                    }
+                });
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SIZE => {
+                with_win(hwnd, |w| {
+                    w.cancel_rename();
+                    w.clamp_scroll();
+                    w.redraw();
+                });
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                info.ptMinTrackSize = POINT { x: (MIN_W * s) as i32, y: (MIN_H * s) as i32 };
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp.0 as *const RECT);
+                with_win(hwnd, |w| {
+                    w.scale = (wp.0 & 0xffff) as f32 / 96.0;
+                    if let Ok(t) = Text::new(w.scale) {
+                        w.text = t;
+                    }
+                    if let Some(f) = w.edit_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                    w.cancel_rename();
+                });
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                apply_theme(hwnd);
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                apply_theme(hwnd);
+                with_win(hwnd, |w| w.redraw());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ACTIVATE => {
+                with_win(hwnd, |w| {
+                    w.active = (wp.0 & 0xffff) != 0;
+                    w.redraw();
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let cmd = with_win(hwnd, |w| {
+                    if !w.tracking {
+                        w.tracking = true;
+                        let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    w.mouse_move(x, y)
+                })
+                .flatten();
+                if let Some(c) = cmd {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_win(hwnd, |w| {
+                    w.tracking = false;
+                    if w.hot.take().is_some() || std::mem::take(&mut w.lights_hot) {
+                        w.redraw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(c) = with_win(hwnd, |w| w.mouse_down(x, y)).flatten() {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = lparam_xy(lp);
+                let cmd = with_win(hwnd, |w| {
+                    w.press_item = None;
+                    if w.zone_at(x, y).is_some() {
+                        return w.mouse_down(x, y);
+                    }
+                    w.item_at(x, y).and_then(|p| w.open_pos(p))
+                })
+                .flatten();
+                if let Some(c) = cmd {
+                    run(hwnd, c);
+                }
+                with_win(hwnd, |w| w.redraw());
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(c) = with_win(hwnd, |w| w.mouse_up(x, y)).flatten() {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                with_win(hwnd, |w| {
+                    w.cancel_rename();
+                    w.search_focus = false;
+                    if let Some(pos) = w.item_at(x, y) {
+                        let file = w.entry(pos).file.clone();
+                        if !w.sel.contains(&file) {
+                            w.sel = HashSet::from([file.clone()]);
+                            w.anchor = Some(file.clone());
+                        }
+                        w.cursor = Some(file);
+                    } else if y >= BAR * w.scale && x >= SIDE * w.scale {
+                        w.sel.clear();
+                    }
+                    w.redraw();
+                });
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                let cmd = with_win(hwnd, |w| {
+                    let g = w.geo();
+                    let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+                    if lp.0 == -1 {
+                        // Tecla de menu: no item com o foco, ou no canto do conteúdo.
+                        let r = w.cursor.as_deref().and_then(|c| w.pos_of(c)).map(|p| w.item_rect(&g, p));
+                        let (x, y) = r.map(|r| (r[0] + 24.0 * g.s, r[1] + r[3] / 2.0)).unwrap_or((g.cx + 20.0, g.first + 20.0));
+                        pt = POINT { x: x as i32, y: y as i32 };
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                    } else {
+                        let mut c = pt;
+                        let _ = ScreenToClient(hwnd, &mut c);
+                        if (c.x as f32) < g.cx || (c.y as f32) < g.top || (c.y as f32) >= g.bottom {
+                            return None;
+                        }
+                    }
+                    Some(Cmd::Menu(w.selected(), pt, key_down(VK_SHIFT.0)))
+                })
+                .flatten();
+                if let Some(c) = cmd {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+                with_win(hwnd, |w| {
+                    w.cancel_rename();
+                    let step = if w.mode == Mode::List { ROW * 3.0 } else { CELL_H * 0.6 } * w.scale;
+                    w.scroll -= delta * step;
+                    w.clamp_scroll();
+                    w.redraw();
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if let Some(c) = with_win(hwnd, |w| w.key(wp.0 as u16)).flatten() {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_SYSKEYDOWN => {
+                let vk = wp.0 as u16;
+                if key_down(VK_MENU.0) && [VK_LEFT.0, VK_RIGHT.0, VK_UP.0].contains(&vk) {
+                    with_win(hwnd, |w| {
+                        match vk {
+                            v if v == VK_LEFT.0 => w.go_back(),
+                            v if v == VK_RIGHT.0 => w.go_forward(),
+                            _ => w.go_up(),
+                        }
+                        w.redraw();
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    with_win(hwnd, |w| w.char(c));
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                let _ = KillTimer(Some(hwnd), wp.0);
+                with_win(hwnd, |w| {
+                    if wp.0 == TIMER_CHANGED {
+                        w.reload();
+                    } else {
+                        w.redraw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LISTED => {
+                let payload = Box::from_raw(lp.0 as *mut (PathBuf, Result<Vec<Entry>, u32>, Option<u64>));
+                let (folder, result, free) = *payload;
+                with_win(hwnd, |w| w.listed(wp.0 as u64, folder, result, free));
+                LRESULT(0)
+            }
+            WM_ICON => {
+                let done = Box::from_raw(lp.0 as *mut IconDone);
+                let IconDone { key, pixmap } = *done;
+                PENDING.with_borrow_mut(|p| p.remove(&key));
+                ICONS.with_borrow_mut(|c| {
+                    // Teto para a memória não crescer ao passear por muitas pastas
+                    // (~35 MB no pior caso); uma tela mostra bem menos que isso.
+                    if c.len() > 1000 {
+                        c.clear();
+                    }
+                    c.insert(key, pixmap);
+                });
+                // Junta várias respostas num redesenho só.
+                SetTimer(Some(hwnd), TIMER_ICONS, 30, None);
+                LRESULT(0)
+            }
+            WM_CHANGED => {
+                SetTimer(Some(hwnd), TIMER_CHANGED, 300, None);
+                LRESULT(0)
+            }
+            WM_RENAME_END => {
+                if let Some((old, new)) = with_win(hwnd, |w| w.end_rename(wp.0 == 1)).flatten() {
+                    run(hwnd, Cmd::Rename(old, new));
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                // A caixa do nome perdeu o foco: vale o que foi digitado.
+                const EN_KILLFOCUS: usize = 0x0200;
+                if wp.0 & 0xffff == EDIT_ID && (wp.0 >> 16) & 0xffff == EN_KILLFOCUS {
+                    let _ = PostMessageW(Some(hwnd), WM_RENAME_END, WPARAM(1), LPARAM(0));
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                if crate::light_theme() {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                let hdc = HDC(wp.0 as *mut c_void);
+                SetTextColor(hdc, COLORREF(0x00F0F0F0));
+                SetBkColor(hdc, COLORREF(0x00302D2D));
+                let brush = EDIT_BRUSH.with_borrow_mut(|b| *b.get_or_insert_with(|| CreateSolidBrush(COLORREF(0x00302D2D))));
+                LRESULT(brush.0 as isize)
+            }
+            WM_DESTROY => {
+                shell::cancel_icons(hwnd);
+                let rc = WINS.with(|w| w.borrow_mut().remove(&(hwnd.0 as isize)));
+                if let Some(rc) = rc
+                    && let Ok(mut w) = rc.try_borrow_mut()
+                {
+                    shell::unwatch(w.watch);
+                    if let Some(f) = w.edit_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                }
+                if WINS.with(|w| w.borrow().is_empty()) {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}

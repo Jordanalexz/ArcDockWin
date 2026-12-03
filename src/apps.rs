@@ -121,7 +121,7 @@ pub fn load_pinned(icon_size: i32) -> Vec<App> {
             }
             continue;
         }
-        if !(line.starts_with(APPS_FOLDER) || Path::new(line).exists()) {
+        if !(line == FINDER || line.starts_with(APPS_FOLDER) || Path::new(line).exists()) {
             continue;
         }
         apps.push(App {
@@ -276,6 +276,39 @@ pub const START: &str = "::start";
 /// Linha do pinned.txt que põe o Iniciar na ponta direita, depois dos apps abertos.
 pub const START_END_LINE: &str = "::start-end";
 
+/// Item do Finder (gerenciador de arquivos do ArcDockWin, `finder.rs`).
+pub const FINDER: &str = "::finder";
+
+/// Põe o Finder como primeiro fixado do dock (uma vez, na primeira execução com ele).
+pub fn pin_finder_first() {
+    let cfg = config_path();
+    let Ok(text) = std::fs::read_to_string(&cfg) else { return };
+    if text.lines().any(|l| l.trim() == FINDER) {
+        return;
+    }
+    let nl = if text.contains("
+") { "
+" } else { "
+" };
+    // Depois dos comentários do topo, antes do primeiro app.
+    let mut out = String::new();
+    let mut placed = false;
+    for line in text.lines() {
+        if !placed && !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            out.push_str(FINDER);
+            out.push_str(nl);
+            placed = true;
+        }
+        out.push_str(line);
+        out.push_str(nl);
+    }
+    if !placed {
+        out.push_str(FINDER);
+        out.push_str(nl);
+    }
+    let _ = std::fs::write(&cfg, out);
+}
+
 /// Nome do app para o balão do dock: descrição do .exe ("Brave Browser") ou nome do app da Store.
 pub fn display_name(source: &str) -> String {
     thread_local! {
@@ -283,6 +316,7 @@ pub fn display_name(source: &str) -> String {
     }
     match source {
         START => return crate::i18n::tr("Lançador"),
+        FINDER => return String::from("Finder"),
         crate::stacks::DOWNLOADS => return crate::i18n::tr("Downloads"),
         crate::stacks::TRASH => return crate::i18n::tr("Lixeira"),
         _ => {}
@@ -385,7 +419,11 @@ pub fn icons_path() -> PathBuf {
 }
 
 fn icon_override(source: &str) -> Option<String> {
-    let key = if source == START { "start".to_string() } else { exe_key(source) };
+    let key = match source {
+        START => "start".to_string(),
+        FINDER => "finder".to_string(),
+        _ => exe_key(source),
+    };
     std::fs::read_to_string(icons_path())
         .ok()?
         .lines()
@@ -408,7 +446,7 @@ pub fn load_icon(source: &str, size: i32) -> Option<Pixmap> {
     if source == START && path.is_none() {
         return start_icon(size as u32);
     }
-    let source = path.unwrap_or_else(|| source.to_string());
+    let source = path.unwrap_or_else(|| if source == FINDER { crate::finder::icon_source() } else { source.to_string() });
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(source), None).ok()?;
@@ -443,7 +481,7 @@ fn trim_transparent(pm: Pixmap) -> Option<Pixmap> {
     pm.clone_rect(rect)
 }
 
-unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP) -> Option<Pixmap> {
+pub(crate) unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP) -> Option<Pixmap> {
     unsafe {
         let mut bm = BITMAP::default();
         if GetObjectW(
@@ -566,6 +604,10 @@ fn window_app(hwnd: HWND, procs: &mut HashMap<u32, String>) -> Option<(String, S
     let key = exe_key(&path);
     if key.is_empty() {
         return None;
+    }
+    // Janelas do Finder (processo `arcdockwin.exe --finder`): ícone próprio, fora das Configurações.
+    if key == "arcdockwin.exe" && window_aumid(hwnd).as_deref() == Some(crate::finder::AUMID) {
+        return Some((FINDER.to_string(), FINDER.to_string()));
     }
     if key == "applicationframehost.exe" {
         // Apps da Store rodam dentro do ApplicationFrameHost; o app real vem do AppUserModelID.
@@ -725,6 +767,10 @@ fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 pub fn activate(source: &str, windows: &[HWND]) {
     if source == START {
         open_start();
+        return;
+    }
+    if source == FINDER && windows.is_empty() {
+        crate::finder::launch(None);
         return;
     }
     unsafe {
