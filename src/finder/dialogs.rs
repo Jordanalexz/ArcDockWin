@@ -9,6 +9,8 @@
 //! - **Shift** segurado quando o diálogo aparece, ou app rodando como administrador: fica o
 //!   diálogo original.
 //! - Diálogos de escolher pasta e os de botão desconhecido ficam como estão.
+//! - Sem piscar: a vista do shell é criada antes de o diálogo aparecer, então ele já fica
+//!   transparente ali (`on_create`). Quando aparece, `on_show` confirma ou devolve.
 //! - Nenhum diálogo fica invisível por engano: sem uma janela do Finder escolhendo por ele (a
 //!   propriedade `PROP` nela) por 1,5 s, ele volta a aparecer. A saída do dock e o vigia (quando
 //!   o dock cai) devolvem todos (`restore_all`).
@@ -48,6 +50,8 @@ struct Hidden {
 
 thread_local! {
     static HIDDEN: RefCell<Vec<Hidden>> = const { RefCell::new(Vec::new()) };
+    /// Escondidos já na criação, esperando aparecer (`on_show` decide).
+    static EARLY: RefCell<Vec<(HWND, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A opção mudou (ou o dock começou): liga ou desliga a vigia.
@@ -101,6 +105,7 @@ fn watch_thread() {
         // Sobra de uma vez em que o dock caiu com um diálogo escondido.
         restore_all();
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let create = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, None, Some(on_create), 0, 0, flags);
         let show = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, flags);
         let fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, flags);
         let timer = SetTimer(None, 0, TICK_MS, Some(tick));
@@ -108,6 +113,7 @@ fn watch_thread() {
             DispatchMessageW(&msg);
         }
         let _ = KillTimer(None, timer);
+        let _ = UnhookWinEvent(create);
         let _ = UnhookWinEvent(show);
         let _ = UnhookWinEvent(fg);
         HIDDEN.with_borrow_mut(|list| {
@@ -115,6 +121,37 @@ fn watch_thread() {
                 make_visible(h.dialog);
             }
         });
+        EARLY.with_borrow_mut(|list| {
+            for (d, _) in list.drain(..) {
+                make_visible(d);
+            }
+        });
+    }
+}
+
+/// A vista do shell nasceu dentro de um diálogo ainda escondido: ele fica transparente já,
+/// antes de aparecer (senão o diálogo do Windows pisca antes do Finder).
+unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if hwnd.is_invalid() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    let c = class(hwnd);
+    if c != "DUIViewWndClassName" && c != "SHELLDLL_DefView" {
+        return;
+    }
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.is_invalid() || root == hwnd || class(root) != "#32770" || IsWindowVisible(root).as_bool() {
+            return;
+        }
+        if EARLY.with_borrow(|l| l.iter().any(|(d, _)| *d == root)) || HIDDEN.with_borrow(|l| l.iter().any(|h| h.dialog == root)) {
+            return;
+        }
+        if GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 || elevated(root) || GetWindowLongW(root, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 {
+            return;
+        }
+        make_transparent(root);
+        EARLY.with_borrow_mut(|l| l.push((root, Instant::now())));
     }
 }
 
@@ -122,15 +159,34 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj: i32
     if hwnd.is_invalid() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
+    // Escondido na criação: daqui em diante, se não for para o Finder, volta a aparecer.
+    let early = EARLY.with_borrow_mut(|l| {
+        let n = l.len();
+        l.retain(|(d, _)| *d != hwnd);
+        l.len() != n
+    });
+    let give_back = || {
+        if early {
+            unsafe { make_visible(hwnd) };
+        }
+    };
     unsafe {
-        if !is_file_dialog(hwnd) || HIDDEN.with_borrow(|l| l.iter().any(|h| h.dialog == hwnd)) {
+        if HIDDEN.with_borrow(|l| l.iter().any(|h| h.dialog == hwnd)) {
+            return;
+        }
+        if !is_file_dialog(hwnd) {
+            give_back();
             return;
         }
         // Shift segurado: o diálogo do Windows.
         if GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 || elevated(hwnd) {
+            give_back();
             return;
         }
-        let Some(save) = kind(hwnd) else { return };
+        let Some(save) = kind(hwnd) else {
+            give_back();
+            return;
+        };
         let name = if save { name_text(hwnd) } else { String::new() };
         let title = text(hwnd);
         make_transparent(hwnd);
@@ -154,6 +210,23 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _:
 
 unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
     let now = Instant::now();
+    // Escondido na criação e nunca apareceu (ou apareceu sem aviso): volta ao normal.
+    let stale: Vec<HWND> = EARLY.with_borrow_mut(|list| {
+        let mut stale = Vec::new();
+        list.retain(|&(d, t)| {
+            let keep = unsafe { IsWindow(Some(d)) }.as_bool() && now - t < START;
+            if !keep {
+                stale.push(d);
+            }
+            keep
+        });
+        stale
+    });
+    for d in stale {
+        if unsafe { IsWindow(Some(d)) }.as_bool() {
+            unsafe { make_visible(d) };
+        }
+    }
     let back: Vec<HWND> = HIDDEN.with_borrow_mut(|list| {
         let mut back = Vec::new();
         list.retain_mut(|h| {
