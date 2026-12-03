@@ -1,0 +1,29 @@
+# DLL "de verdade" dos botões estilo Mac: carregada pela carregadora dentro dos programas,
+# esconde os botões nativos e desenha o semáforo numa janela sobreposta na mesma thread.
+# Sem std (nada de TLS implícita nem CRT dentro dos programas dos outros) e sem dependências.
+# Compilado pelo build.rs do ArcDockWin; não faz parte do workspace dele.
+
+[package]
+name = "arcdock_mb_hook"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+[profile.dev]
+panic = "abort"
