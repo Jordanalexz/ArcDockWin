@@ -80,6 +80,7 @@ enum Opt {
     AllMonitors,
     Autostart,
     WinKey,
+    GameMode,
     AutoUpdate,
 }
 
@@ -297,6 +298,10 @@ fn toggle(o: Opt) {
             config::set_win_key_launcher(!config::win_key_launcher());
             crate::winkey::config_changed();
         }
+        Opt::GameMode => {
+            config::set_game_mode(!config::game_mode());
+            crate::gamemode::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -465,6 +470,7 @@ fn blocks(page: usize) -> Vec<Block> {
             Block::Card(vec![
                 Row::Toggle(Opt::Autostart, "Iniciar com o Windows", config::autostart()),
                 Row::Toggle(Opt::WinKey, "Tecla Windows abre o lançador", config::win_key_launcher()),
+                Row::Toggle(Opt::GameMode, "Modo jogo (economiza recursos com um jogo na frente)", config::game_mode()),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),

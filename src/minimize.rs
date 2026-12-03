@@ -132,7 +132,8 @@ pub fn shutdown() {
 
 /// Chamado pela tela de Configurações quando `animcfg` muda (liga/desliga ganchos etc.).
 pub fn config_changed() {
-    if !crate::animcfg::enabled() {
+    // Modo jogo: o gancho global de mouse/teclado sai enquanto o jogo está na frente.
+    if !crate::animcfg::enabled() || crate::gamemode::active() {
         stop_hooks();
     } else if HOOK_THREAD.compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         std::thread::spawn(hook_thread);

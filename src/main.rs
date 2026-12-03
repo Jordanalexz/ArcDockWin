@@ -7,6 +7,7 @@ mod colordb;
 mod config;
 mod control;
 mod deskclick;
+mod gamemode;
 mod drag;
 mod banner;
 mod finder;
@@ -1218,6 +1219,7 @@ unsafe extern "system" fn on_foreground(
     _: u32,
     _: u32,
 ) {
+    gamemode::foreground_changed();
     with_docks(|d| {
         d.cover_dirty = true;
         // O que está atrás do vidro mudou: re-amostra depois que a animação do Windows acaba.
@@ -1786,6 +1788,7 @@ fn main() -> windows::core::Result<()> {
         wallpaper::prewarm();
         minimize::init();
         deskclick::config_changed();
+        gamemode::start();
         winkey::config_changed();
         launcher::preload();
         autostart();

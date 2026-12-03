@@ -40,7 +40,8 @@ static CLICKS: OnceLock<Sender<POINT>> = OnceLock::new();
 
 /// Liga ou desliga o gancho conforme a opção (no início e quando a opção muda).
 pub fn config_changed() {
-    if !crate::config::desktop_click() {
+    // No modo jogo o gancho global de mouse sai, como o da animação de minimizar.
+    if !crate::config::desktop_click() || crate::gamemode::active() {
         stop();
     } else if HOOK_THREAD.compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         CLICKS.get_or_init(|| {
