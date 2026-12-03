@@ -2010,6 +2010,7 @@ fn main() -> windows::core::Result<()> {
         winkey::config_changed();
         finder::explorer::config_changed();
         hotcorners::config_changed();
+        finder::dialogs::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
@@ -2099,6 +2100,7 @@ unsafe fn teardown() {
     minimize::shutdown();
     deskclick::stop();
     finder::explorer::shutdown();
+    finder::dialogs::shutdown();
     wallpaper::shutdown();
     panel::close();
     let docks = DOCKS.with(|d| d.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());

@@ -86,6 +86,7 @@ enum Opt {
     GameMode,
     FinderFolders,
     OwnWinD,
+    FinderDialogs,
     AutoUpdate,
 }
 
@@ -337,6 +338,10 @@ fn toggle(o: Opt) {
             config::set_own_win_d(!config::own_win_d());
             crate::winkey::config_changed();
         }
+        Opt::FinderDialogs => {
+            config::set_finder_dialogs(!config::finder_dialogs());
+            crate::finder::dialogs::config_changed();
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -553,6 +558,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Win+D do ArcDockWin",
                     "Minimiza as janelas sem animação; de novo, traz de volta",
                     config::own_win_d(),
+                ),
+                Row::ToggleSub(
+                    Opt::FinderDialogs,
+                    "Abrir e salvar arquivos no Finder",
+                    "Os diálogos dos apps; com Shift, fica o do Windows",
+                    config::finder_dialogs(),
                 ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
