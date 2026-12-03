@@ -107,6 +107,9 @@ pub(crate) enum Hit {
     Trash,
     Header(Col),
     Thumb,
+    /// Caminho no rodapé (clique para digitar) e o botão de copiar ao lado.
+    Path,
+    PathCopy,
 }
 
 /// Seleção por retângulo (coordenadas do conteúdo, já com a rolagem).
@@ -139,6 +142,12 @@ pub(crate) struct Win {
     scroll: f32,
     search: String,
     search_focus: bool,
+    /// Caminho sendo digitado no rodapé (`None`: só mostra a pasta aberta).
+    path_edit: Option<String>,
+    /// Texto do caminho todo selecionado (digitar ou colar substitui).
+    path_all: bool,
+    /// O caminho digitado não existe: borda vermelha até mudar o texto.
+    path_bad: bool,
     show_hidden: bool,
     places: Vec<Place>,
     /// Onde começam as pastas de nuvem e as unidades em `places`.
@@ -364,6 +373,9 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             scroll: 0.0,
             search: String::new(),
             search_focus: false,
+            path_edit: None,
+            path_all: false,
+            path_bad: false,
             show_hidden: false,
             places: all,
             cloud_from,
@@ -577,6 +589,7 @@ impl Win {
         self.scroll = 0.0;
         self.search.clear();
         self.search_focus = false;
+        self.path_edit = None;
         self.error = None;
         self.title = items::folder_title(&self.folder, &self.places);
         unsafe {
@@ -878,7 +891,17 @@ impl Win {
         unsafe {
             SetCapture(self.hwnd);
         }
-        if let Some(hit) = self.zone_at(x, y) {
+        let hit = self.zone_at(x, y);
+        if hit == Some(Hit::Path) {
+            match self.path_edit {
+                // Segundo clique tira a seleção e deixa o cursor no fim.
+                Some(_) => self.path_all = false,
+                None => self.start_path_edit(),
+            }
+        } else if hit != Some(Hit::PathCopy) {
+            self.path_edit = None;
+        }
+        if let Some(hit) = hit {
             if hit == Hit::Search {
                 self.search_focus = true;
             } else if hit == Hit::Thumb {
@@ -1033,7 +1056,11 @@ impl Win {
             Hit::Forward => self.go_forward(),
             Hit::ViewIcons => self.set_mode(Mode::Icons),
             Hit::ViewList => self.set_mode(Mode::List),
-            Hit::Search | Hit::Thumb => {}
+            Hit::Search | Hit::Thumb | Hit::Path => {}
+            Hit::PathCopy => {
+                let text = self.path_edit.clone().unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
+                crate::launcher::copy_text(&text);
+            }
             Hit::SearchClear => {
                 self.search.clear();
                 self.rearrange();
@@ -1072,6 +1099,11 @@ impl Win {
     fn key(&mut self, vk: u16) -> Option<Cmd> {
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
+        if self.path_edit.is_some() {
+            self.path_key(vk, ctrl);
+            self.redraw();
+            return None;
+        }
         if self.search_focus {
             if vk == VK_ESCAPE.0 {
                 self.search.clear();
@@ -1106,6 +1138,11 @@ impl Win {
             v if ctrl && v == b'W' as u16 => Some(Cmd::SysCommand(SC_CLOSE)),
             v if ctrl && v == b'F' as u16 => {
                 self.search_focus = true;
+                None
+            }
+            // Ctrl+L: digitar ou colar um caminho (o atalho dos navegadores e do Explorador).
+            v if ctrl && v == b'L' as u16 => {
+                self.start_path_edit();
                 None
             }
             v if ctrl && v == b'1' as u16 => {
@@ -1169,8 +1206,99 @@ impl Win {
         cmd
     }
 
+    // ---- Caminho no rodapé ------------------------------------------------------------------
+
+    fn start_path_edit(&mut self) {
+        self.cancel_rename();
+        self.search_focus = false;
+        self.path_edit = Some(self.folder.to_string_lossy().into_owned());
+        self.path_all = true;
+        self.path_bad = false;
+    }
+
+    /// Põe `text` no lugar da seleção (ou no fim).
+    fn path_insert(&mut self, text: &str) {
+        let all = std::mem::take(&mut self.path_all);
+        if let Some(edit) = &mut self.path_edit {
+            if all {
+                edit.clear();
+            }
+            edit.push_str(text);
+        }
+        self.path_bad = false;
+    }
+
+    fn path_key(&mut self, vk: u16, ctrl: bool) {
+        let text = self.path_edit.clone().unwrap_or_default();
+        match vk {
+            v if v == VK_ESCAPE.0 => self.path_edit = None,
+            v if v == VK_RETURN.0 => self.go_typed(&text),
+            v if ctrl && v == b'A' as u16 => self.path_all = true,
+            v if v == VK_DELETE.0 && self.path_all => self.path_insert(""),
+            v if ctrl && v == b'C' as u16 => crate::launcher::copy_text(&text),
+            v if ctrl && v == b'X' as u16 => {
+                crate::launcher::copy_text(&text);
+                self.path_edit = Some(String::new());
+                self.path_all = false;
+            }
+            v if ctrl && v == b'V' as u16 => {
+                // Só a primeira linha: colar várias não faz sentido num caminho.
+                if let Some(t) = paste_text() {
+                    let line = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+                    self.path_insert(&line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Vai para o caminho digitado: pasta abre; arquivo abre a pasta dele com ele selecionado.
+    fn go_typed(&mut self, text: &str) {
+        // Sem a barra do fim ("Documents\"), senão ela aparece no rodapé.
+        let text = expand_env(text.trim().trim_matches('"').trim()).trim_end_matches(['\\', '/']).to_string();
+        if text.is_empty() {
+            self.path_edit = None;
+            return;
+        }
+        // "C:" sozinho é a pasta atual do processo nessa unidade; o que se quer é a raiz.
+        let text = if text.len() == 2 && text.ends_with(':') { format!("{text}\\") } else { text };
+        let mut path = PathBuf::from(&text);
+        if path.is_relative() {
+            path = self.folder.join(path);
+        }
+        if path.is_dir() {
+            self.path_edit = None;
+            self.navigate(path, true);
+        } else if path.is_file()
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        {
+            let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
+            let same = parent == self.folder;
+            self.path_edit = None;
+            self.navigate(parent, true);
+            self.then_select = Some((name, false));
+            if same {
+                self.reload();
+            }
+        } else {
+            self.path_bad = true;
+            self.path_all = true;
+        }
+    }
+
     fn char(&mut self, c: char) {
-        if self.search_focus {
+        if self.path_edit.is_some() {
+            if c == '\u{8}' {
+                if self.path_all {
+                    self.path_insert("");
+                } else if let Some(edit) = &mut self.path_edit {
+                    edit.pop();
+                    self.path_bad = false;
+                }
+            } else if !c.is_control() && !key_down(VK_CONTROL.0) {
+                self.path_insert(&c.to_string());
+            }
+        } else if self.search_focus {
             if c == '\u{8}' {
                 self.search.pop();
             } else if !c.is_control() {
@@ -1182,6 +1310,66 @@ impl Win {
             self.type_ahead(c);
         }
         self.redraw();
+    }
+}
+
+/// Troca `%VARIAVEL%` pelo valor e `~` pela pasta do usuário, como no Executar do Windows.
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%').filter(|&b| b > 0).and_then(|b| std::env::var(&after[..b]).ok().map(|v| (b, v))) {
+            Some((b, v)) => {
+                out.push_str(&v);
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    if (out == "~" || out.starts_with("~\\") || out.starts_with("~/"))
+        && let Ok(home) = std::env::var("USERPROFILE")
+    {
+        out = format!("{home}{}", &out[1..]);
+    }
+    out
+}
+
+/// Texto da área de transferência; se forem arquivos copiados, o caminho do primeiro.
+fn paste_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        } else if let Ok(h) = GetClipboardData(CF_HDROP) {
+            let mut buf = [0u16; 1024];
+            let n = DragQueryFileW(HDROP(h.0), 0, Some(&mut buf)) as usize;
+            if n > 0 {
+                out = Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]));
+            }
+        }
+        let _ = CloseClipboard();
+        out
     }
 }
 
@@ -1415,6 +1603,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_win(hwnd, |w| {
                     w.cancel_rename();
                     w.search_focus = false;
+                    w.path_edit = None;
                     if let Some(pos) = w.item_at(x, y) {
                         let file = w.entry(pos).file.clone();
                         if !w.sel.contains(&file) {
