@@ -356,7 +356,7 @@ pub(crate) fn draw(w: &mut Win) {
         texts.push(op(&tr(label), Font::Small, [18.0 * s, *y, SIDE * s - 30.0 * s, 22.0 * s], LEAD, pal.dim, None));
         *y += 22.0 * s;
     };
-    let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, hit: Hit, current: bool| {
+    let place_row = |pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>, y: &mut f32, name: &str, glyph: u16, icon: Option<&Pixmap>, hit: Hit, current: bool| {
         let r = [8.0 * s, *y, SIDE * s - 16.0 * s, row];
         if current {
             fill(pm, r, 6.0 * s, c.soft_sel);
@@ -364,19 +364,28 @@ pub(crate) fn draw(w: &mut Win) {
             fill(pm, r, 6.0 * s, pal.hover);
         }
         zones.push((r, hit));
-        texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, [r[0] + 6.0 * s, *y, 22.0 * s, row], CENTER, rgba(pal.accent), None));
+        let gbox = [r[0] + 6.0 * s, *y, 22.0 * s, row];
+        match icon {
+            // Ícone do Windows (pasta de nuvem), no tamanho do glifo.
+            Some(icon) => icon_or_glyph(pm, texts, Some(icon.clone()), [gbox[0] + 1.0 * s, *y + (row - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s], true, pal.ink, gbox),
+            None => texts.push(op(&String::from_utf16_lossy(&[glyph]), Font::Icon, gbox, CENTER, rgba(pal.accent), None)),
+        }
         texts.push(op(name, Font::Body, [r[0] + 34.0 * s, *y, r[2] - 40.0 * s, row], LEAD, pal.ink, None));
         *y += row;
     };
     section(&mut texts, &mut y, "Favoritos");
     for (i, p) in w.places.iter().enumerate() {
+        if i == w.cloud_from && w.cloud_from < w.drives_from {
+            y += 8.0 * s;
+            section(&mut texts, &mut y, "Nuvem");
+        }
         if i == w.drives_from {
             y += 8.0 * s;
             section(&mut texts, &mut y, "Locais");
         }
-        place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, Hit::Place(i), p.path == w.folder);
+        place_row(&mut pm, &mut texts, &mut zones, &mut y, &p.name, p.glyph, p.icon.as_ref(), Hit::Place(i), p.path == w.folder);
     }
-    place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, Hit::Trash, false);
+    place_row(&mut pm, &mut texts, &mut zones, &mut y, &tr("Lixeira"), 0xE74D, None, Hit::Trash, false);
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;
