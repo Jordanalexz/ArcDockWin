@@ -107,6 +107,46 @@ pub fn foreground_changed(fg: HWND) -> bool {
     }
 }
 
+/// Ao ligar: cada tela começa com o app mais à frente nela (sem esperar a troca de foco).
+pub fn seed() {
+    unsafe extern "system" fn add(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let list = &mut *(lp.0 as *mut Vec<HWND>);
+            let mut cloaked = 0u32;
+            let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                size_of::<u32>() as u32,
+            );
+            if IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && cloaked == 0
+                && GetWindowTextLengthW(hwnd) > 0
+                && GetWindow(hwnd, GW_OWNER).map_or(true, |o| o.is_invalid())
+                && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            {
+                list.push(hwnd);
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut all = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    // EnumWindows vai da frente para trás: a primeira de cada tela é a da frente.
+    for hwnd in all {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        if CURRENT.with_borrow(|l| l.iter().any(|(m, _)| *m == hmon)) {
+            continue;
+        }
+        if let Read::App(app) = unsafe { read_app(hwnd) } {
+            CURRENT.with_borrow_mut(|l| l.push((hmon, app)));
+        }
+    }
+}
+
 enum Read {
     Keep,
     Clear,
