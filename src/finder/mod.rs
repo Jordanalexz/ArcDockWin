@@ -79,6 +79,9 @@ const WM_PICK_OK: u32 = WM_APP + 5;
 const WM_PICK_CANCEL: u32 = WM_APP + 6;
 /// Etiquetas da pasta lidas (tags.rs).
 const WM_TAGS: u32 = WM_APP + 7;
+/// Dimensões de uma imagem lidas em segundo plano (Galeria; o ponteiro vai no LPARAM).
+const WM_DIMS: u32 = WM_APP + 8;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ICONS: usize = 1;
 const TIMER_CHANGED: usize = 2;
@@ -100,6 +103,13 @@ pub(crate) const CELL_H: f32 = 108.0;
 pub(crate) const BIG: f32 = 64.0;
 pub(crate) const SMALL: f32 = 16.0;
 pub(crate) const PAD: f32 = 10.0;
+/// Galeria: altura da faixa de miniaturas, lado da célula e da miniatura, largura do painel de
+/// informações e lado máximo da imagem grande.
+pub(crate) const STRIP: f32 = 92.0;
+pub(crate) const GAL_CELL: f32 = 76.0;
+pub(crate) const GAL_THUMB: f32 = 62.0;
+pub(crate) const INFO_W: f32 = 230.0;
+const GAL_MAX: f32 = 1600.0;
 const MIN_W: f32 = 620.0;
 const MIN_H: f32 = 380.0;
 const START_W: f32 = 960.0;
@@ -109,6 +119,8 @@ const START_H: f32 = 600.0;
 pub(crate) enum Mode {
     Icons,
     List,
+    /// Item selecionado grande em cima, faixa de miniaturas embaixo.
+    Gallery,
 }
 
 /// Áreas clicáveis fora da lista de itens.
@@ -120,6 +132,9 @@ pub(crate) enum Hit {
     Forward,
     ViewIcons,
     ViewList,
+    ViewGallery,
+    /// Botão que mostra ou esconde o painel de informações da Galeria.
+    GalleryInfo,
     Search,
     SearchClear,
     Place(usize),
@@ -284,6 +299,11 @@ pub(crate) struct Win {
     col_drag: Option<(Col, f32, [f32; 3], f32)>,
     /// Modo escolher (diálogo Abrir/Salvar de outro app).
     pub(crate) pick: Option<Pick>,
+    /// Painel de informações à direita na Galeria (ligado por padrão).
+    gallery_info: bool,
+    /// Dimensões da imagem selecionada na Galeria: caminho pedido e resposta (None até chegar
+    /// ou se não for imagem).
+    dims: Option<(PathBuf, Option<(u32, u32)>)>,
 }
 
 impl std::ops::Deref for Win {
@@ -305,6 +325,9 @@ thread_local! {
     static WINS: RefCell<HashMap<isize, Rc<RefCell<Win>>>> = RefCell::new(HashMap::new());
     static ICONS: RefCell<HashMap<IconKey, Option<Pixmap>>> = RefCell::new(HashMap::new());
     static PENDING: RefCell<shell::Pending> = RefCell::new(HashSet::new());
+    /// Imagens grandes do palco da Galeria, à parte do cache dos ícones: poucas (cada uma pode
+    /// ter vários MB) e só as últimas.
+    static LARGE: RefCell<Vec<(IconKey, Option<Rc<Pixmap>>)>> = const { RefCell::new(Vec::new()) };
     static EDIT_BRUSH: RefCell<Option<HBRUSH>> = const { RefCell::new(None) };
     /// Última janela do Finder ativada (recebe as pastas abertas de fora como aba).
     static FRONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -645,6 +668,8 @@ fn create_window(tab: Tab, near: Option<HWND>, at: Option<POINT>) -> Option<HWND
             col_w: items::load_columns(),
             col_drag: None,
             pick: None,
+            gallery_info: true,
+            dims: None,
         };
         let rc = Rc::new(RefCell::new(win));
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
@@ -705,6 +730,19 @@ pub(crate) struct Geo {
     pub foot: f32,
 }
 
+/// Áreas da Galeria: palco (o item grande), faixa de miniaturas embaixo e painel de
+/// informações à direita (`None` se escondido ou sem espaço).
+pub(crate) struct Gal {
+    pub stage: [f32; 4],
+    pub strip: [f32; 4],
+    pub info: Option<[f32; 4]>,
+    pub cell: f32,
+}
+
+fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
 /// Faixa do modo escolher: caixa do nome, Cancelar e OK.
 pub(crate) fn pick_rects(g: &Geo) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let s = g.s;
@@ -755,6 +793,20 @@ impl Win {
         Geo { s, w, h, bar, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
     }
 
+    pub(crate) fn gallery(&self, g: &Geo) -> Gal {
+        let s = g.s;
+        let (top, bottom) = (g.first, g.bottom);
+        let iw = if self.gallery_info && g.cw >= 560.0 * s { (INFO_W * s).round() } else { 0.0 };
+        let right = g.w - iw;
+        let sh = (STRIP * s).round().min(((bottom - top) * 0.5).max(0.0));
+        Gal {
+            stage: [g.cx, top, right - g.cx, (bottom - sh - top).max(0.0)],
+            strip: [g.cx, bottom - sh, right - g.cx, sh],
+            info: (iw > 0.0).then_some([right, top, iw, bottom - top]),
+            cell: (GAL_CELL * s).round(),
+        }
+    }
+
     pub(crate) fn columns(&self, g: &Geo) -> usize {
         let s = g.s;
         (((g.cw - 2.0 * PAD * s) / (CELL_W * s)).floor() as usize).max(1)
@@ -771,6 +823,11 @@ impl Win {
                 let (c, r) = (pos % cols, pos / cols);
                 [g.cx + PAD * s + c as f32 * cell, g.first + PAD * s + r as f32 * CELL_H * s - self.scroll, cell, CELL_H * s]
             }
+            // Na Galeria, a célula da faixa (a rolagem é horizontal).
+            Mode::Gallery => {
+                let a = self.gallery(g);
+                [a.strip[0] + PAD * s + pos as f32 * a.cell - self.scroll, a.strip[1] + (a.strip[3] - a.cell) / 2.0, a.cell, a.cell]
+            }
         }
     }
 
@@ -779,11 +836,13 @@ impl Win {
         match self.mode {
             Mode::List => n as f32 * ROW * g.s,
             Mode::Icons => n.div_ceil(self.columns(g)) as f32 * CELL_H * g.s + 2.0 * PAD * g.s,
+            Mode::Gallery => n as f32 * self.gallery(g).cell + 2.0 * PAD * g.s,
         }
     }
 
     pub(crate) fn max_scroll(&self, g: &Geo) -> f32 {
-        (self.content_height(g) - (g.bottom - g.first)).max(0.0)
+        let visible = if self.mode == Mode::Gallery { self.gallery(g).strip[2] } else { g.bottom - g.first };
+        (self.content_height(g) - visible).max(0.0)
     }
 
     fn clamp_scroll(&mut self) {
@@ -818,6 +877,18 @@ impl Win {
                     return None;
                 }
                 r * cols + c
+            }
+            // No palco, o item grande é o selecionado; na faixa, a miniatura sob o mouse.
+            Mode::Gallery => {
+                let a = self.gallery(&g);
+                if inside(a.stage, x, y) {
+                    return self.focus_pos();
+                }
+                let r0 = self.item_rect(&g, 0);
+                if !inside(a.strip, x, y) || x < r0[0] || y < r0[1] || y >= r0[1] + r0[3] {
+                    return None;
+                }
+                ((x - r0[0]) / a.cell) as usize
             }
         };
         (pos < self.view.len()).then_some(pos)
@@ -974,11 +1045,30 @@ impl Win {
             t.cursor = None;
         }
         self.clamp_scroll();
+        self.gallery_select();
+    }
+
+    /// Na Galeria sempre há um item no palco: sem seleção, fica o primeiro.
+    fn gallery_select(&mut self) {
+        if self.mode == Mode::Gallery && self.sel.is_empty() && !self.view.is_empty() {
+            self.select_to(0, false);
+        }
     }
 
     fn ensure_visible(&mut self, pos: usize) {
         let g = self.geo();
         let r = self.item_rect(&g, pos);
+        if self.mode == Mode::Gallery {
+            let a = self.gallery(&g);
+            let (l, rt) = (a.strip[0] + PAD * g.s, a.strip[0] + a.strip[2] - PAD * g.s);
+            if r[0] < l {
+                self.scroll -= l - r[0];
+            } else if r[0] + r[2] > rt {
+                self.scroll += r[0] + r[2] - rt;
+            }
+            self.clamp_scroll();
+            return;
+        }
         if r[1] < g.first {
             self.scroll -= g.first - r[1];
         } else if r[1] + r[3] > g.bottom {
@@ -1210,7 +1300,15 @@ impl Win {
         let cur = self.cursor.as_deref().and_then(|c| self.pos_of(c));
         let g = self.geo();
         let cols = if self.mode == Mode::Icons { self.columns(&g) as isize } else { 1 };
-        let page = (((g.bottom - g.first) / (if self.mode == Mode::List { ROW } else { CELL_H } * g.s)).floor() as isize).max(1) * cols;
+        // Galeria: uma fila só; esquerda e direita andam um item, e a página é a faixa visível.
+        let sideways = cols > 1 || self.mode == Mode::Gallery;
+        let page = match self.mode {
+            Mode::Gallery => {
+                let a = self.gallery(&g);
+                ((a.strip[2] / a.cell).floor() as isize).max(1)
+            }
+            _ => (((g.bottom - g.first) / (if self.mode == Mode::List { ROW } else { CELL_H } * g.s)).floor() as isize).max(1) * cols,
+        };
         let next = match cur {
             None if vk == VK_END.0 => n - 1,
             None => 0,
@@ -1219,8 +1317,8 @@ impl Win {
                 match vk {
                     v if v == VK_UP.0 => c - cols,
                     v if v == VK_DOWN.0 => c + cols,
-                    v if v == VK_LEFT.0 && cols > 1 => c - 1,
-                    v if v == VK_RIGHT.0 && cols > 1 => c + 1,
+                    v if v == VK_LEFT.0 && sideways => c - 1,
+                    v if v == VK_RIGHT.0 && sideways => c + 1,
                     v if v == VK_HOME.0 => 0,
                     v if v == VK_END.0 => n - 1,
                     v if v == VK_PRIOR.0 => c - page,
@@ -1269,6 +1367,12 @@ impl Win {
                 (x, r[1] + 1.0 * s, (view::name_width(self, &g) - (SMALL + 10.0) * s).max(80.0 * s), r[3] - 2.0 * s)
             }
             Mode::Icons => (r[0] + 2.0 * s, r[1] + (BIG + 12.0) * s, r[2] - 4.0 * s, 22.0 * s),
+            // Galeria: no lugar do nome, embaixo da imagem grande.
+            Mode::Gallery => {
+                let st = self.gallery(&g).stage;
+                let w = (st[2] * 0.6).max(160.0 * s).min(st[2]);
+                (st[0] + (st[2] - w) / 2.0, st[1] + st[3] - 32.0 * s, w, 22.0 * s)
+            }
         };
         unsafe {
             let Ok(edit) = CreateWindowExW(
@@ -1390,6 +1494,37 @@ impl Win {
         }
     }
 
+    /// Imagem grande do palco da Galeria: `Some(None)` se o arquivo não tem miniatura, `None`
+    /// enquanto não chega. Ao pedir, tira da fila as grandes que ainda não começaram (a
+    /// seleção já passou por elas).
+    pub(crate) fn big(&self, key: IconKey) -> Option<Option<Rc<Pixmap>>> {
+        if let Some(found) = LARGE.with_borrow(|b| b.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())) {
+            return Some(found);
+        }
+        if PENDING.with_borrow_mut(|p| p.insert(key.clone())) {
+            let dropped = shell::request_large(self.hwnd, WM_ICON, key);
+            PENDING.with_borrow_mut(|p| dropped.iter().for_each(|k| _ = p.remove(k)));
+        }
+        None
+    }
+
+    /// Ícone já no cache, sem pedir (`Some(None)`: o Windows não deu um).
+    pub(crate) fn peek_icon(&self, key: &IconKey) -> Option<Option<Pixmap>> {
+        ICONS.with_borrow(|c| c.get(key).cloned())
+    }
+
+    /// Dimensões da imagem `path` para o painel da Galeria; pede na primeira vez.
+    pub(crate) fn image_dims(&mut self, path: &Path) -> Option<(u32, u32)> {
+        match &self.dims {
+            Some((p, d)) if p == path => *d,
+            _ => {
+                self.dims = Some((path.to_path_buf(), None));
+                shell::request_dims(self.hwnd, WM_DIMS, path);
+                None
+            }
+        }
+    }
+
     /// Ícone pronto do cache, ou pede (a resposta chega como WM_ICON).
     pub(crate) fn icon(&self, key: IconKey) -> Option<Pixmap> {
         if let Some(found) = ICONS.with_borrow(|c| c.get(&key).cloned()) {
@@ -1467,6 +1602,8 @@ impl Win {
                     self.press_item = Some((x, y, file));
                 }
             }
+            // Galeria: fora das miniaturas (vão da faixa, painel) a seleção fica.
+            None if self.mode == Mode::Gallery => {}
             None => {
                 if !ctrl {
                     self.sel.clear();
@@ -1641,6 +1778,14 @@ impl Win {
             Hit::Forward => self.go_forward(),
             Hit::ViewIcons => self.set_mode(Mode::Icons),
             Hit::ViewList => self.set_mode(Mode::List),
+            Hit::ViewGallery => self.set_mode(Mode::Gallery),
+            Hit::GalleryInfo => {
+                self.cancel_rename();
+                self.gallery_info = !self.gallery_info;
+                if let Some(pos) = self.focus_pos() {
+                    self.ensure_visible(pos);
+                }
+            }
             Hit::Search | Hit::Thumb | Hit::Path | Hit::ColEdge(_) | Hit::Tab(_) => {}
             Hit::TabClose(i) => return self.close_tab(i),
             Hit::TabNew => {
@@ -1706,6 +1851,7 @@ impl Win {
             if let Some(pos) = self.cursor.as_deref().and_then(|c| self.pos_of(c)) {
                 self.ensure_visible(pos);
             }
+            self.gallery_select();
         }
     }
 
@@ -1808,6 +1954,10 @@ impl Win {
             }
             v if ctrl && v == b'2' as u16 => {
                 self.set_mode(Mode::List);
+                None
+            }
+            v if ctrl && v == b'3' as u16 => {
+                self.set_mode(Mode::Gallery);
                 None
             }
             v if ctrl && v == b'R' as u16 || v == VK_F5.0 => {
@@ -2679,7 +2829,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             w.anchor = Some(file.clone());
                         }
                         w.cursor = Some(file);
-                    } else if y >= w.geo().top && x >= SIDE * w.scale {
+                    } else if y >= w.geo().top && x >= SIDE * w.scale && w.mode != Mode::Gallery {
                         w.sel.clear();
                     }
                     w.redraw();
@@ -2728,10 +2878,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
                 with_win(hwnd, |w| {
                     w.cancel_rename();
-                    let step = if w.mode == Mode::List { ROW * 3.0 } else { CELL_H * 0.6 } * w.scale;
+                    // Na Galeria a roda rola a faixa na horizontal, uma miniatura por dente.
+                    let step = match w.mode {
+                        Mode::List => ROW * 3.0,
+                        Mode::Icons => CELL_H * 0.6,
+                        Mode::Gallery => GAL_CELL,
+                    } * w.scale;
                     w.scroll -= delta * step;
                     w.clamp_scroll();
                     w.redraw();
+                });
+                LRESULT(0)
+            }
+            // Roda horizontal (touchpad): só a faixa da Galeria anda de lado.
+            WM_MOUSEHWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+                with_win(hwnd, |w| {
+                    if w.mode == Mode::Gallery {
+                        w.scroll += delta * GAL_CELL * w.scale;
+                        w.clamp_scroll();
+                        w.redraw();
+                    }
                 });
                 LRESULT(0)
             }
@@ -2785,6 +2952,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let done = Box::from_raw(lp.0 as *mut IconDone);
                 let IconDone { key, pixmap } = *done;
                 PENDING.with_borrow_mut(|p| p.remove(&key));
+                if key.want == shell::Want::Large {
+                    LARGE.with_borrow_mut(|b| {
+                        if b.len() >= 3 {
+                            b.remove(0);
+                        }
+                        b.push((key, pixmap.map(Rc::new)));
+                    });
+                    SetTimer(Some(hwnd), TIMER_ICONS, 30, None);
+                    return LRESULT(0);
+                }
                 ICONS.with_borrow_mut(|c| {
                     // Teto para a memória não crescer ao passear por muitas pastas
                     // (~35 MB no pior caso); uma tela mostra bem menos que isso.
@@ -2799,6 +2976,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CHANGED => {
                 SetTimer(Some(hwnd), TIMER_CHANGED, 300, None);
+                LRESULT(0)
+            }
+            WM_DIMS => {
+                let done = Box::from_raw(lp.0 as *mut (PathBuf, Option<(u32, u32)>));
+                let (path, dims) = *done;
+                with_win(hwnd, |w| {
+                    if let Some((p, d)) = &mut w.dims
+                        && *p == path
+                    {
+                        *d = dims;
+                        w.redraw();
+                    }
+                });
                 LRESULT(0)
             }
             WM_DEVICECHANGE => {
