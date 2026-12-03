@@ -263,6 +263,14 @@ impl Audio {
         unsafe { Some((e.GetMasterVolumeLevelScalar().ok()?, e.GetMute().ok()?.as_bool())) }
     }
 
+    pub fn set_mute(&self, mute: bool) {
+        if let Some(e) = &self.endpoint {
+            unsafe {
+                let _ = e.SetMute(mute, std::ptr::null());
+            }
+        }
+    }
+
     pub fn set_level(&self, level: f32) {
         if let Some(e) = &self.endpoint {
             unsafe {

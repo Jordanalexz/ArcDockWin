@@ -91,6 +91,8 @@ const TIMER_USAGE: usize = 7;
 /// Relê o layout de teclado do app em foco: o Win+Espaço e o Alt+Shift não avisam ninguém.
 const TIMER_KEYBOARD: usize = 8;
 const KEYBOARD_MS: u32 = 400;
+/// Quadros da Dynamic Island (forma mudando, ondas da mídia); o intervalo vem de `island::step`.
+const TIMER_ISLAND: usize = 9;
 /// Largura (px) de cada fatia do brilho do wallpaper.
 const LUMA_BUCKET: usize = 16;
 pub(crate) const GLYPH_CPU: u16 = 0xE950;
@@ -156,6 +158,8 @@ enum Kind {
     Keyboard,
     /// Bateria (glifo e %) ou só o botão de energia; o clique abre o menu de energia.
     Power,
+    /// Dynamic Island (pílula desenhada em `redraw`); o clique abre o painel de mídia.
+    Island,
 }
 
 /// Glifo do botão de energia (PowerButton), no lugar da bateria quando não há uma.
@@ -627,6 +631,31 @@ impl Bar {
                 }
                 items.push(Item { kind: Kind::Usage(p), l: 0.0, r: lx + pad, text });
             }
+            // Pílula na largura animada (a forma vem em `redraw`); com o volume na tela, o glifo
+            // e o número vão como texto. Largura 0: sem item.
+            Module::Island => {
+                let w = crate::island::width() * s;
+                if w >= 1.0 {
+                    let mut text = Vec::new();
+                    let c = crate::island::content();
+                    let settled = crate::island::settled(&c);
+                    let gw = GLYPH_W * s;
+                    match c {
+                        crate::island::Content::Volume { level, muted } if settled => {
+                            if let Some(t) = self.text_layout(&[volume_glyph((level, muted))], &self.icon_fmt, gw) {
+                                text.push((t, pad + 10.0 * s, 1.0));
+                            }
+                            let pct: Vec<u16> = format!("{}%", (level * 100.0).round() as i32).encode_utf16().collect();
+                            if let Some(t) = self.text_layout(&pct, &self.text_fmt, 200.0) {
+                                let x = pad + w - 10.0 * s - Self::text_width(&t);
+                                text.push((t, x, 1.0));
+                            }
+                        }
+                        _ => {}
+                    }
+                    items.push(Item { kind: Kind::Island, l: 0.0, r: w + 2.0 * pad, text });
+                }
+            }
         }
         items
     }
@@ -756,6 +785,8 @@ impl Bar {
             .items
             .iter()
             .map(|it| match app {
+                // A pílula é sempre preta: texto branco.
+                _ if it.kind == Kind::Island => false,
                 Some(_) => light,
                 None => self.wall_light(it.l, it.r).unwrap_or(light),
             })
@@ -787,6 +818,9 @@ impl Bar {
             if let Some(p) = rounded_rect(it.l, m, it.r - it.l, h - 1.0 - 2.0 * m, 5.0 * s) {
                 pm.fill_path(&p, &solid(hover), FillRule::Winding, id, None);
             }
+        }
+        if let Some(it) = self.items.iter().find(|i| i.kind == Kind::Island) {
+            draw_island(pm, it.l + PAD * s, it.r - PAD * s, h - 1.0, s);
         }
         for it in &self.items {
             if let Kind::Tray(i) = it.kind
@@ -828,7 +862,9 @@ impl Bar {
                 let Ok(brush) = target.CreateSolidColorBrush(&color, None) else { return false };
                 target.BeginDraw();
                 for (it, &il) in self.items.iter().zip(&item_light) {
-                    let c = if app.is_some() || il == light {
+                    let c = if it.kind == Kind::Island {
+                        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }
+                    } else if app.is_some() || il == light {
                         color
                     } else if il {
                         D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.88 }
@@ -946,6 +982,81 @@ fn liquid_sheen(pm: &mut Pixmap, w: f32, h: f32, light: bool) {
     }
 }
 
+/// Pílula da Dynamic Island entre `l` e `r`, centrada na altura `h` da barra: preta, com a capa
+/// e as ondas (mídia) ou o trilho do volume. O glifo e o número do volume são texto (D2D).
+fn draw_island(pm: &mut Pixmap, l: f32, r: f32, h: f32, s: f32) {
+    use crate::island::{self, Content};
+    use tiny_skia::{FilterQuality, Pattern, SpreadMode};
+    let id = Transform::identity();
+    let (top, bottom) = (2.0 * s, h - 2.0 * s);
+    let ph = bottom - top;
+    if r - l < 1.0 {
+        return;
+    }
+    if let Some(p) = rounded_rect(l, top, r - l, ph, ph / 2.0) {
+        pm.fill_path(&p, &solid([0, 0, 0, 240]), FillRule::Winding, id, None);
+    }
+    let c = island::content();
+    if !island::settled(&c) {
+        return;
+    }
+    match c {
+        Content::Media { cover, playing } => {
+            let cs = ph - 6.0 * s;
+            let (cx, cy) = (l + (ph - cs) / 2.0 + 2.0 * s, top + (ph - cs) / 2.0);
+            // Cor das ondas: a média da capa, clareada (como no iPhone); sem capa, branco.
+            let mut tint = [255u8, 255, 255, 235];
+            let size = tiny_skia::IntSize::from_wh(crate::media::COVER, crate::media::COVER);
+            if let Some(px) = cover.zip(size).and_then(|(px, size)| tiny_skia::Pixmap::from_vec(px, size)) {
+                let k = cs / crate::media::COVER as f32;
+                let tf = Transform::from_row(k, 0.0, 0.0, k, cx, cy);
+                if let Some(path) = rounded_rect(cx, cy, cs, cs, 4.0 * s) {
+                    let shader = Pattern::new(px.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, 1.0, tf);
+                    let paint = Paint { shader, anti_alias: true, ..Default::default() };
+                    pm.fill_path(&path, &paint, FillRule::Winding, id, None);
+                }
+                let n = (px.data().len() / 4).max(1) as u32;
+                let sum = px
+                    .data()
+                    .chunks_exact(4)
+                    .fold([0u32; 3], |a, p| [a[0] + p[0] as u32, a[1] + p[1] as u32, a[2] + p[2] as u32]);
+                let avg = sum.map(|v| (v / n) as f32);
+                let max = avg.iter().copied().fold(1.0, f32::max);
+                // Leva o canal mais forte a ~230: mantém o tom e garante brilho sobre o preto.
+                if max > 24.0 {
+                    let k = 230.0 / max;
+                    tint = [(avg[0] * k) as u8, (avg[1] * k) as u8, (avg[2] * k) as u8, 235];
+                }
+            }
+            let (bw, gap) = (2.4 * s, 2.2 * s);
+            let max_h = ph - 9.0 * s;
+            let mut x = r - ph / 2.0 - 4.0 * bw - 3.0 * gap + 2.0 * s;
+            for v in island::bars(island::phase(), playing) {
+                let bh = (max_h * v).max(2.0 * s);
+                if let Some(p) = rounded_rect(x, top + (ph - bh) / 2.0, bw, bh, bw / 2.0) {
+                    pm.fill_path(&p, &solid(tint), FillRule::Winding, id, None);
+                }
+                x += bw + gap;
+            }
+        }
+        Content::Volume { level, muted } => {
+            let (tl, tr) = (l + 34.0 * s, r - 46.0 * s);
+            let th = 4.0 * s;
+            let ty = top + (ph - th) / 2.0;
+            if let Some(p) = rounded_rect(tl, ty, tr - tl, th, th / 2.0) {
+                pm.fill_path(&p, &solid([255, 255, 255, 60]), FillRule::Winding, id, None);
+            }
+            let fill = if muted { 0.0 } else { level.clamp(0.0, 1.0) };
+            if fill > 0.0
+                && let Some(p) = rounded_rect(tl, ty, ((tr - tl) * fill).max(th), th, th / 2.0)
+            {
+                pm.fill_path(&p, &solid([255, 255, 255, 235]), FillRule::Winding, id, None);
+            }
+        }
+        Content::None => {}
+    }
+}
+
 fn solid([r, g, b, a]: [u8; 4]) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(r, g, b, a);
@@ -982,6 +1093,7 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
         Kind::Usage(Provider::Claude) => ("claude", || Box::new(crate::usage::UsagePanel::new(Provider::Claude))),
         Kind::Usage(Provider::Codex) => ("codex", || Box::new(crate::usage::UsagePanel::new(Provider::Codex))),
         Kind::Power => ("power", || Box::new(crate::power::PowerPanel { battery: true })),
+        Kind::Island => ("island", || Box::new(crate::island::IslandPanel::default())),
         Kind::Tray(_) | Kind::Desktop | Kind::Keyboard => return None,
     })
 }
@@ -989,6 +1101,22 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
 /// Janela da barra principal (destino das mensagens de trabalho feito em outra thread).
 pub fn hwnd() -> HWND {
     MAIN.get()
+}
+
+/// Onde a pílula da island está na barra principal, para o cartão de notificação sair dela:
+/// (centro x e borda de baixo da barra na tela, largura atual da pílula, escala). Sem pílula
+/// (nada tocando), o centro da barra.
+pub fn island_spot() -> Option<(i32, i32, f32, f32)> {
+    with_bar(MAIN.get(), |b| {
+        let s = b.scale;
+        // Mesma geometria de `draw_island`.
+        let ph = (b.rect.bottom - b.rect.top) as f32 - 1.0 - 4.0 * s;
+        let (cx, pw) = match b.items.iter().find(|i| i.kind == Kind::Island) {
+            Some(it) => ((it.l + it.r) / 2.0, (it.r - it.l - 2.0 * PAD * s).max(ph)),
+            None => ((b.rect.right - b.rect.left) as f32 / 2.0, ph),
+        };
+        (b.rect.left + cx.round() as i32, b.rect.bottom, pw, s)
+    })
 }
 
 /// Um painel abriu ou fechou: refaz o realce do item dono dele nas barras.
@@ -1038,9 +1166,53 @@ pub fn settings_changed() {
     update_usage();
     update_keyboard();
     update_battery();
+    if config::module_on(Module::Island) {
+        crate::media::refresh(None);
+    }
+    island_kick();
+    volkeys_sync();
     for_bars(|b| {
         b.relayout();
         b.redraw();
+    });
+}
+
+/// Algo da Dynamic Island mudou (mídia, volume, módulo ligado): o próximo quadro já recalcula
+/// a forma e o timer segue enquanto houver animação.
+fn island_kick() {
+    if active() && config::module_on(Module::Island) {
+        unsafe {
+            SetTimer(Some(MAIN.get()), TIMER_ISLAND, 16, None);
+        }
+    }
+}
+
+/// Com a island ligada, as teclas de volume passam pelo dock (o volume aparece só nela).
+fn volkeys_sync() {
+    crate::volkeys::set((active() && config::module_on(Module::Island)).then(|| MAIN.get()));
+}
+
+/// Tecla de volume segurada pelo gancho: muda o volume em passos de 2%, como o Windows
+/// (aumentar também tira o mudo). A mudança volta como WM_AUDIO e a island mostra.
+fn volume_key(key: crate::volkeys::Key) {
+    use crate::volkeys::Key;
+    AUDIO.with(|a| {
+        if let Ok(a) = a.try_borrow()
+            && let Some(a) = a.as_ref()
+            && let Some((level, muted)) = a.state()
+        {
+            let step = (level * 50.0).round();
+            match key {
+                Key::Up => {
+                    if muted {
+                        a.set_mute(false);
+                    }
+                    a.set_level((step + 1.0) / 50.0);
+                }
+                Key::Down => a.set_level((step - 1.0) / 50.0),
+                Key::Mute => a.set_mute(!muted),
+            }
+        }
     });
 }
 
@@ -1300,6 +1472,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         update_stats();
                         update_battery();
                         panel::notify(crate::control::TICK, 0);
+                        // A island acompanha a mídia sem a Central aberta (a resposta chega em
+                        // control::WM_UPDATE).
+                        if config::module_on(Module::Island) {
+                            crate::media::refresh(None);
+                            crate::notify::request_access();
+                            crate::notify::poll(hwnd);
+                        }
+                    }
+                    TIMER_ISLAND => {
+                        let next = crate::island::step();
+                        for_bars(|b| {
+                            b.relayout();
+                            b.redraw();
+                        });
+                        match next {
+                            Some(ms) => {
+                                SetTimer(Some(hwnd), TIMER_ISLAND, ms, None);
+                            }
+                            None => {
+                                let _ = KillTimer(Some(hwnd), TIMER_ISLAND);
+                            }
+                        }
                     }
                     TIMER_USAGE => update_usage(),
                     TIMER_KEYBOARD => update_keyboard(),
@@ -1323,7 +1517,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            crate::notify::WM_NOTICE => {
+                while let Some(n) = crate::notify::take() {
+                    crate::banner::show(n);
+                }
+                panel::notify(crate::notify::WM_NOTICE, 0);
+                LRESULT(0)
+            }
+            crate::volkeys::WM_VOLKEY => {
+                if let Some(key) = crate::volkeys::Key::from_wparam(wp.0) {
+                    volume_key(key);
+                }
+                LRESULT(0)
+            }
             status::WM_AUDIO => {
+                // Volume ou mudo mudou: a island mostra o nível por um instante.
+                if wp.0 == 0 && config::module_on(Module::Island) {
+                    let state = AUDIO.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(|a| a.state())));
+                    if let Some((level, muted)) = state {
+                        crate::island::volume_changed(level, muted);
+                        island_kick();
+                    }
+                }
                 if wp.0 == 1 {
                     AUDIO.with(|a| {
                         if let Ok(mut a) = a.try_borrow_mut()
@@ -1353,6 +1568,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             | crate::bluetooth::WM_BT_PANEL
             | crate::wifi::WM_WIFI
             | crate::control::WM_UPDATE => {
+                if msg == crate::control::WM_UPDATE {
+                    island_kick();
+                }
                 panel::notify(msg, wp.0);
                 LRESULT(0)
             }
@@ -1588,6 +1806,7 @@ pub fn create() {
         }
         // Avisa mudanças de som (WM_AUDIO); a roda do mouse no botão da central muda o volume.
         AUDIO.with(|a| *a.borrow_mut() = Audio::new(hwnd));
+        volkeys_sync();
         USAGE.with(|u| *u.borrow_mut() = Some(status::Usage::new()));
         update_clock();
         SetTimer(Some(hwnd), TIMER_STATS, STATS_MS, None);
@@ -1629,6 +1848,7 @@ pub fn destroy() {
     let bars = BARS.with(|b| b.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default());
     bars.into_iter().for_each(remove);
     AUDIO.with(|a| *a.borrow_mut() = None);
+    crate::volkeys::set(None);
     USAGE.with(|u| *u.borrow_mut() = None);
     KEYBOARD_SEEN.set((0, 0));
     KEYBOARD.with_borrow_mut(String::clear);

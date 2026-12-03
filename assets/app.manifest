@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Liga o exe ao pacote esparso de packaging/ (mesmo nome e publisher). Sem o pacote
+     registrado, o Windows ignora o <msix> e o exe roda como sempre. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="0.5.0.0" name="ArcDockWin" type="win32" />
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="CN=ArcDockWin Local" packageName="ArcDockWin.Local" applicationId="ArcDockWin" />
+</assembly>
