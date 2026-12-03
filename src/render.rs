@@ -201,22 +201,7 @@ pub fn draw(
         let (lift, alert) = crate::attention::state(&app.windows);
         let y = icon_bottom - slot.size;
         let y = y - lift * y.min(slot.size * 0.5);
-        match &app.icon {
-            // O ícone como ele é, ocupando o espaço do app (sem caixa por trás).
-            Some(icon) => {
-                let (iw, ih) = (icon.width() as f32, icon.height() as f32);
-                let s = slot.size / iw.max(ih);
-                let ox = sx + (slot.size - iw * s) / 2.0;
-                let oy = y + (slot.size - ih * s) / 2.0;
-                let tr = Transform::from_row(s, 0.0, 0.0, s, ox, oy);
-                pm.draw_pixmap(0, 0, icon.as_ref(), &icon_paint, tr, None);
-            }
-            None => {
-                if let Some(p) = rounded_rect(sx, y, slot.size, slot.size, slot.size * 0.22) {
-                    pm.fill_path(&p, &solid([120, 120, 128, 220]), FillRule::Winding, id, None);
-                }
-            }
-        }
+        draw_icon(pm, app.icon.as_ref(), sx, y, slot.size, &icon_paint);
         if alert {
             let r = m.dot * 2.5;
             if let Some(badge) = PathBuilder::from_circle(sx + slot.size - r, y + r, r) {
@@ -237,14 +222,34 @@ pub fn draw(
     }
 }
 
-fn solid([r, g, b, a]: [u8; 4]) -> Paint<'static> {
+/// O ícone como ele é, ocupando a caixa `size` × `size` em (x, y) sem caixa por trás;
+/// sem ícone, um quadrado cinza arredondado. Usado pelo dock e pelo alternador de apps.
+pub(crate) fn draw_icon(pm: &mut Pixmap, icon: Option<&Pixmap>, x: f32, y: f32, size: f32, paint: &PixmapPaint) {
+    match icon {
+        Some(icon) => {
+            let (iw, ih) = (icon.width() as f32, icon.height() as f32);
+            let s = size / iw.max(ih);
+            let ox = x + (size - iw * s) / 2.0;
+            let oy = y + (size - ih * s) / 2.0;
+            let tr = Transform::from_row(s, 0.0, 0.0, s, ox, oy);
+            pm.draw_pixmap(0, 0, icon.as_ref(), paint, tr, None);
+        }
+        None => {
+            if let Some(p) = rounded_rect(x, y, size, size, size * 0.22) {
+                pm.fill_path(&p, &solid([120, 120, 128, 220]), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+pub(crate) fn solid([r, g, b, a]: [u8; 4]) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(r, g, b, a);
     p.anti_alias = true;
     p
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     // Constante de Bézier para quartos de círculo.
     let k = r * 0.5523;
