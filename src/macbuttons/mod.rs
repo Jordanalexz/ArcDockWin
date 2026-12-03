@@ -11,14 +11,18 @@
 //! - filtra processo e janela (`filter.rs`) e instala `WH_GETMESSAGE` **por thread** (nunca
 //!   global), com a carregadora como módulo, e acorda a thread com `WM_NULL`;
 //! - guarda o gancho por thread com a hora de criação da thread, e a decisão por processo com
-//!   a hora de criação do processo: o Windows reaproveita IDs.
+//!   a hora de criação do processo: o Windows reaproveita IDs;
+//! - programas de 32 bits: o gancho é pedido ao hospedeiro de 32 bits (`host.rs`), que só é
+//!   iniciado quando aparece o primeiro desses programas.
 //!
 //! Desligar: publica "desligado" na memória compartilhada, manda desfazer a todas as janelas
 //! marcadas e solta os ganchos. Fechar o dock (ou reiniciar) só solta os ganchos: as janelas
-//! ficam com a barra (a DLL continua presa nelas) e o dock seguinte assume.
+//! ficam com a barra (a DLL continua presa nelas) e o dock seguinte assume. Nos dois casos o
+//! hospedeiro de 32 bits, se estiver rodando, sai junto.
 
 mod files;
 mod filter;
+mod host;
 
 #[path = "../../macbuttons/shared.rs"]
 mod shared;
@@ -72,8 +76,8 @@ struct Running {
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
-/// O aviso da tabela de ganchos cheia já foi dado nesta execução do dock.
-static WARNED_FULL: AtomicBool = AtomicBool::new(false);
+/// O aviso da tabela de ganchos cheia já foi dado nesta execução do dock (64 e 32 bits).
+static WARNED_FULL: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// Liga ou desliga conforme a opção (na partida e quando ela muda).
 pub fn config_changed() {
@@ -109,11 +113,19 @@ fn stop(undo: bool) {
     let _ = r.handle.join();
 }
 
-/// Gancho de uma thread: o handle e a hora de criação da thread (`None`: falhou, não tentar
-/// de novo para esta mesma thread).
+/// Gancho de uma thread, com a hora de criação da thread.
 struct ThreadHook {
-    hook: Option<HHOOK>,
+    hook: Hook,
     created: u64,
+}
+
+enum Hook {
+    /// Instalado pelo dock (programa de 64 bits).
+    Local(HHOOK),
+    /// Instalado pelo hospedeiro de 32 bits.
+    Host,
+    /// Falhou: não tentar de novo para esta mesma thread.
+    Failed,
 }
 
 struct Shell {
@@ -123,8 +135,10 @@ struct Shell {
     threads: HashMap<u32, ThreadHook>,
     /// PID → (hora de criação, permitido).
     procs: HashMap<u32, (u64, bool)>,
-    /// Tabela de DLLs de gancho cheia (erro 126): não tenta mais.
+    /// Tabela de DLLs de gancho cheia (erro 126): não tenta mais, separado por bits.
     full64: bool,
+    full32: bool,
+    host: host::Host,
     own_pid: u32,
 }
 
@@ -154,9 +168,21 @@ fn run(ready: std::sync::mpsc::Sender<u32>) {
 
         let mut undo = false;
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.hwnd.is_invalid() && msg.message == WM_STOP {
+            if !msg.hwnd.is_invalid() {
+                continue;
+            }
+            if msg.message == WM_STOP {
                 undo = msg.wParam.0 != 0;
                 break;
+            }
+            if msg.message == host::WM_HOST_READY {
+                let hwnd = HWND(msg.wParam.0 as *mut _);
+                let pid = msg.lParam.0 as u32;
+                let ready = SHELL.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|sh| sh.host.ready(hwnd, pid))));
+                // As janelas de 32 bits vistas enquanto ele iniciava.
+                if ready == Some(true) {
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(0));
+                }
             }
         }
 
@@ -170,7 +196,7 @@ fn run(ready: std::sync::mpsc::Sender<u32>) {
             undo_all();
         }
         if let Some(shell) = SHELL.with(|s| s.borrow_mut().take()) {
-            shell.release();
+            shell.release(undo);
         }
         drop(map);
     }
@@ -189,7 +215,7 @@ fn setup() -> Option<(files::SharedMap, files::Dlls)> {
         crate::log::line("botões Mac: não deu para criar a memória compartilhada");
         return None;
     };
-    map.publish(Some(&dlls.hook64));
+    map.publish(Some(&dlls));
     Some((map, dlls))
 }
 
@@ -209,20 +235,25 @@ impl Shell {
                 threads: HashMap::new(),
                 procs: HashMap::new(),
                 full64: false,
+                full32: false,
+                host: host::Host::new(dlls.hook32.clone(), GetCurrentThreadId()),
                 own_pid: GetCurrentProcessId(),
             })
         }
     }
 
-    fn release(self) {
+    /// Solta os ganchos; `undo` também manda o hospedeiro soltar os dele (sem `undo` eles
+    /// somem quando o hospedeiro sai, e as janelas tratadas ficam como estão).
+    fn release(self, undo: bool) {
         unsafe {
             for t in self.threads.values() {
-                if let Some(h) = t.hook {
+                if let Hook::Local(h) = t.hook {
                     let _ = UnhookWindowsHookEx(h);
                 }
             }
             let _ = FreeLibrary(self.loader);
         }
+        self.host.quit(undo);
     }
 
     /// A janela merece a barra? Se sim, garante o gancho na thread dela.
@@ -233,15 +264,14 @@ impl Shell {
             }
             let mut pid = 0u32;
             let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if tid == 0 || pid == self.own_pid {
+            if tid == 0 || pid == self.own_pid || pid == self.host.pid() {
                 return;
             }
             let known = self.procs.get(&pid).copied();
             let Some(info) = self.filter.process(pid, |created| known.filter(|k| k.0 == created).map(|k| k.1)) else {
                 return;
             };
-            // Nesta versão, só 64 bits.
-            let mut allowed = info.allowed && !info.wow64;
+            let mut allowed = info.allowed;
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             // Janela de motor de jogo ou tela cheia sem borda: o processo inteiro sai.
@@ -252,7 +282,7 @@ impl Shell {
             if !allowed || !candidate(hwnd, style, ex, creating) || !quiet() {
                 return;
             }
-            self.hook_thread(tid, hwnd);
+            self.hook_thread(tid, hwnd, info.wow64);
         }
     }
 
@@ -264,9 +294,9 @@ impl Shell {
         self.procs.insert(pid, (created, allowed));
     }
 
-    unsafe fn hook_thread(&mut self, tid: u32, hwnd: HWND) {
+    unsafe fn hook_thread(&mut self, tid: u32, hwnd: HWND, wow64: bool) {
         unsafe {
-            if self.full64 {
+            if (wow64 && self.full32) || (!wow64 && self.full64) {
                 return;
             }
             let Some(created) = thread_created(tid) else { return };
@@ -276,22 +306,46 @@ impl Shell {
             if self.threads.len() > PRUNE_AT {
                 self.prune();
             }
+            if wow64 {
+                self.hook_thread32(tid, created, hwnd);
+                return;
+            }
             let hook = SetWindowsHookExW(WH_GETMESSAGE, self.proc, Some(self.loader.into()), tid);
             match hook {
                 Ok(h) => {
-                    self.threads.insert(tid, ThreadHook { hook: Some(h), created });
+                    self.threads.insert(tid, ThreadHook { hook: Hook::Local(h), created });
                     // O Windows só carrega a DLL quando a thread puxa uma mensagem.
                     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                 }
                 Err(_) if GetLastError().0 == ERROR_MOD_NOT_FOUND => {
                     self.full64 = true;
-                    warn_table_full();
+                    warn_table_full(64);
                 }
                 Err(_) => {
-                    self.threads.insert(tid, ThreadHook { hook: None, created });
+                    self.threads.insert(tid, ThreadHook { hook: Hook::Failed, created });
                 }
             }
         }
+    }
+
+    /// Programa de 32 bits: o gancho vem do hospedeiro (que também acorda a janela).
+    fn hook_thread32(&mut self, tid: u32, created: u64, hwnd: HWND) {
+        let hook = match self.host.hook(tid, hwnd) {
+            host::Reply::Code(0) => Hook::Host,
+            host::Reply::Code(ERROR_MOD_NOT_FOUND) => {
+                self.full32 = true;
+                warn_table_full(32);
+                return;
+            }
+            host::Reply::Code(_) | host::Reply::Busy => Hook::Failed,
+            host::Reply::NotReady => return,
+            host::Reply::Died => {
+                // Os ganchos dele foram junto: pedir de novo ao próximo hospedeiro.
+                self.threads.retain(|_, t| !matches!(t.hook, Hook::Host));
+                return;
+            }
+        };
+        self.threads.insert(tid, ThreadHook { hook, created });
     }
 
     /// Esquece threads que já morreram (o gancho delas o Windows já soltou).
@@ -425,21 +479,22 @@ fn undo_all() {
     }
 }
 
-/// Tabela de DLLs de gancho cheia: avisa uma vez por login (no log do dock).
-fn warn_table_full() {
-    if WARNED_FULL.swap(true, Ordering::Relaxed) {
+/// Tabela de DLLs de gancho cheia: avisa uma vez por login (no log do dock), com marca
+/// separada para 64 e 32 bits.
+fn warn_table_full(bits: u32) {
+    if WARNED_FULL[(bits == 32) as usize].swap(true, Ordering::Relaxed) {
         return;
     }
     let login = login_id().unwrap_or_default();
-    let mark = files::dir().join("tabela-cheia.txt");
+    let mark = files::dir().join(format!("tabela-cheia-{bits}.txt"));
     if std::fs::read_to_string(&mark).is_ok_and(|s| s.trim() == login) {
         return;
     }
     let _ = std::fs::write(&mark, &login);
-    crate::log::line(
-        "botões Mac: o Windows não aceita mais DLLs de gancho nesta sessão (erro 126); \
-         programas novos ficam sem os botões até sair e entrar no Windows",
-    );
+    crate::log::line(&format!(
+        "botões Mac: o Windows não aceita mais DLLs de gancho de {bits} bits nesta sessão (erro 126); \
+         programas de {bits} bits novos ficam sem os botões até sair e entrar no Windows"
+    ));
 }
 
 /// Identificador do login atual (`AuthenticationId` do token).

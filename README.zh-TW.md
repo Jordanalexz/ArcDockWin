@@ -88,6 +88,7 @@ ArcDockWin 會自動到 GitHub 檢查新版本。有新版本時，Dock 的右�
 ```powershell
 git clone https://github.com/claudsondouglas/ArcDockWin.git
 cd ArcDockWin
+rustup target add i686-pc-windows-msvc   # Mac 風格按鈕的 32 位元 DLL
 cargo build --release
 .\target\release\arcdockwin.exe
 ```

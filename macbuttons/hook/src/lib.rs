@@ -9,6 +9,9 @@
 //!   arrastar, duplo clique e encaixe continuam sendo da barra nativa;
 //! - desfaz tudo quando o dock manda a mensagem registrada de desfazer.
 //!
+//! A cópia de 32 bits também serve de hospedeiro dos ganchos para programas de 32 bits
+//! (`host.rs`, rodando dentro do `rundll32` de 32 bits).
+//!
 //! Regras que valem para o código todo:
 //! - sem std: nada de TLS implícita (`thread_local!` derrubava programas) nem CRT; o estado
 //!   por thread usa `TlsAlloc`;
@@ -25,6 +28,8 @@ mod bar;
 mod color;
 mod ffi;
 mod guard;
+#[cfg(target_pointer_width = "32")]
+mod host;
 mod mem;
 mod paint;
 mod scan;
