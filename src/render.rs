@@ -24,6 +24,8 @@ pub struct Metrics {
     /// Lado da tela (side.rs): o desenho é sempre deitado; os ícones saem virados para ficar
     /// em pé depois do giro.
     pub side: Side,
+    /// Indicador de app aberto em traço (~1/3 do ícone) em vez do ponto.
+    pub line: bool,
 }
 
 impl Metrics {
@@ -47,6 +49,7 @@ impl Metrics {
             radius: (config::dock_radius() * scale).min(base / 2.0 + pad),
             dot: 1.7 * scale,
             side: Side::current(),
+            line: config::dock_indicator() == "line",
         }
     }
 
@@ -73,6 +76,16 @@ impl Theme {
     pub fn new(light: bool, accent: Option<[u8; 4]>) -> Self {
         // Opacidade da tinta: a das Configurações (padrão 50%).
         let alpha = (crate::config::dock_opacity() / 100.0 * 255.0).round() as u8;
+        // Cor do vidro: a do tema do Windows, clara, escura ou a de destaque. Na de destaque,
+        // pontos e bordas seguem o quanto ela é clara.
+        let glass = crate::config::dock_glass();
+        let tinted = accent.filter(|_| glass == "accent");
+        let light = match (glass.as_str(), tinted) {
+            ("light", _) => true,
+            ("dark", _) => false,
+            (_, Some([r, g, b, _])) => 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 160.0,
+            _ => light,
+        };
         let (tint, border, dot, divider, sheen) = if light {
             ([250, 250, 252, alpha], [255, 255, 255, 178], [0, 0, 0, 170], [0, 0, 0, 45], [0, 0, 0, 0])
         } else {
@@ -87,7 +100,12 @@ impl Theme {
             (true, true) => [255, 255, 255, (alpha as f32 * 0.6) as u8],
             (true, false) => [30, 30, 34, (alpha as f32 * 0.55) as u8],
         };
-        Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light, liquid }
+        let (tint, accent) = match tinted {
+            // Vidro na cor de destaque: o app em foco não pode usar a mesma cor.
+            Some([r, g, b, _]) => ([r, g, b, if liquid { (alpha as f32 * 0.6) as u8 } else { alpha }], [dot[0], dot[1], dot[2], 255]),
+            None => (tint, accent.unwrap_or(dot)),
+        };
+        Self { tint, border, dot, divider, sheen, accent, light, liquid }
     }
 }
 
@@ -297,7 +315,7 @@ pub fn draw(
         // macOS-style single running-app indicator; the focused app uses the system accent.
         if !app.windows.is_empty() {
             let color = if focus == Some(i) { theme.accent } else { theme.dot };
-            let w = m.dot * 3.6;
+            let w = if m.line { slot.size / 3.0 } else { m.dot * 3.6 };
             let h = m.dot * 1.5;
             let x = sx + slot.size / 2.0 - w / 2.0;
             let y = icon_bottom + m.pad / 2.0 + 0.5 - h / 2.0;

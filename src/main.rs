@@ -566,8 +566,10 @@ impl Dock {
                 self.appbar = true;
             }
             let b = self.monitor_bounds;
-            // Dock em repouso (sem o espaço livre do zoom) mais a distância até a borda.
-            let h = (self.m.margin + self.m.base + 2.0 * self.m.pad).ceil() as i32;
+            // Dock em repouso (sem o espaço livre do zoom), a distância até a borda e a folga
+            // para as janelas maximizadas.
+            let gap = config::dock_max_gap() * self.scale;
+            let h = (self.m.margin + self.m.base + 2.0 * self.m.pad + gap).ceil() as i32;
             abd.rc = match self.m.side {
                 Side::Bottom => RECT { left: b.left, top: b.bottom - h, right: b.right, bottom: b.bottom },
                 Side::Left => RECT { left: b.left, top: b.top, right: b.left + h, bottom: b.bottom },
