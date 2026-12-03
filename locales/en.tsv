@@ -262,10 +262,17 @@ Não foi possível ler esta pasta.	Couldn't read this folder.
 Nuvem	Cloud
 Adicionar aos Favoritos	Add to Favorites
 Remover dos Favoritos	Remove from Favorites
+Abrir em nova aba	Open in New Tab
+Abrir em novas abas	Open in New Tabs
+Fechar aba	Close Tab
+Fechar outras abas	Close Other Tabs
+Mover aba para nova janela	Move Tab to New Window
 Salvar	Save
 Cancelar	Cancel
 Salvar como:	Save as:
 Abrir e salvar arquivos no Finder	Open and save files in Finder
 Os diálogos dos apps; com Shift, fica o do Windows	Apps' file dialogs; hold Shift for the Windows one
+Abrir pastas em abas	Open folders in tabs
+Pastas abertas de fora viram aba na janela do Finder	Folders opened from elsewhere become a tab in the Finder window
 Abrir com {app}	Open with {app}
 Arquivo na nuvem, ainda não baixado: abra para baixar.	Cloud file, not downloaded yet: open it to download.

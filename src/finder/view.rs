@@ -1,5 +1,5 @@
-//! Desenho da janela do Finder: barra lateral sobre o Mica, barra de ferramentas, itens em
-//! ícones ou lista, rodapé. Tudo numa DIB (tiny-skia para as formas, DirectWrite para o texto).
+//! Desenho da janela do Finder: barra lateral sobre o Mica, barra de ferramentas, barra de
+//! abas, itens em ícones ou lista, rodapé. Tudo numa DIB (tiny-skia para as formas, DirectWrite para o texto).
 
 use tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use windows::Win32::Graphics::DirectWrite::{
@@ -28,6 +28,8 @@ struct Colors {
     segment: [u8; 4],
     thumb: [u8; 4],
     light_off: [u8; 4],
+    /// Fundo da barra de abas (a aba ativa tem o fundo da janela).
+    tabs: [u8; 4],
 }
 
 fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
@@ -42,6 +44,7 @@ fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
         segment: if light { [0, 0, 0, 30] } else { [255, 255, 255, 40] },
         thumb: if light { [0, 0, 0, 80] } else { [255, 255, 255, 90] },
         light_off: if light { [208, 208, 212, 255] } else { [84, 84, 88, 255] },
+        tabs: if light { [232, 232, 236, 255] } else { [20, 20, 22, 255] },
     }
 }
 
@@ -250,10 +253,10 @@ pub(crate) fn draw(w: &mut Win) {
     }
 
     // Barra de ferramentas.
-    fill(&mut pm, [g.cx, 0.0, g.cw, g.top], 0.0, c.pane);
-    line(&mut pm, g.cx, g.top - 1.0, g.cw, pal.line);
+    fill(&mut pm, [g.cx, 0.0, g.cw, g.bar], 0.0, c.pane);
+    line(&mut pm, g.cx, g.bar - 1.0, g.cw, pal.line);
     let btn = 28.0 * s;
-    let by = (g.top - btn) / 2.0;
+    let by = (g.bar - btn) / 2.0;
     let mut bx = g.cx + 12.0 * s;
     for (hit, glyph, enabled) in [(Hit::Back, 0xE76Bu16, !w.back.is_empty()), (Hit::Forward, 0xE76C, !w.forward.is_empty())] {
         let r = [bx, by, btn, btn];
@@ -270,7 +273,7 @@ pub(crate) fn draw(w: &mut Win) {
     let seg_w = 32.0 * s;
     let seg = [search[0] - 12.0 * s - 2.0 * seg_w, by, 2.0 * seg_w, btn];
     let title_x = bx + 12.0 * s;
-    texts.push(op(&w.title, Font::Title, [title_x, 0.0, (seg[0] - 12.0 * s - title_x).max(0.0), g.top], LEAD, pal.ink, None));
+    texts.push(op(&w.title, Font::Title, [title_x, 0.0, (seg[0] - 12.0 * s - title_x).max(0.0), g.bar], LEAD, pal.ink, None));
 
     // Ícones | Lista.
     fill(&mut pm, seg, 7.0 * s, pal.control);
@@ -308,6 +311,10 @@ pub(crate) fn draw(w: &mut Win) {
         let r = [search[0] + search[2] - 24.0 * s, by, 22.0 * s, btn];
         zones.push((r, Hit::SearchClear));
         texts.push(op("\u{E711}", Font::Icon, r, CENTER, pal.dim, None));
+    }
+
+    if w.tabs.len() > 1 {
+        tab_bar(w, &g, &c, &pal, &mut pm, &mut texts, &mut zones);
     }
 
     // Rodapé: caminho da pasta à esquerda (clique para digitar outro), itens e espaço livre à direita.
@@ -392,7 +399,7 @@ pub(crate) fn draw(w: &mut Win) {
     // ---- Barra lateral ----
     // Botões da janela: vermelho, amarelo e verde; cinza com a janela inativa.
     const LIGHTS: [[u8; 4]; 3] = [[255, 95, 87, 255], [254, 188, 46, 255], [40, 200, 64, 255]];
-    let (d, cy) = (12.0 * s, g.top / 2.0);
+    let (d, cy) = (12.0 * s, g.bar / 2.0);
     for (i, color) in LIGHTS.into_iter().enumerate() {
         let cx = (20.0 + 6.0 + i as f32 * 20.0) * s;
         let on = w.active || w.lights_hot;
@@ -403,7 +410,7 @@ pub(crate) fn draw(w: &mut Win) {
         }
         zones.push(([cx - d / 2.0 - 3.0 * s, cy - d / 2.0 - 3.0 * s, d + 6.0 * s, d + 6.0 * s], Hit::Light(i as u8)));
     }
-    let mut y = g.top + 6.0 * s;
+    let mut y = g.bar + 6.0 * s;
     let row = 28.0 * s;
     // A lateral para no rodapé (no modo escolher, acima da faixa de baixo): o que não cabe
     // inteiro fica de fora.
@@ -504,6 +511,94 @@ pub(crate) fn draw(w: &mut Win) {
 
     w.text.draw(memdc, bw, bh, &texts);
     w.zones = zones;
+}
+
+/// Barra de abas (só com duas ou mais, como no Finder): as abas dividem a largura por igual, a
+/// ativa tem o fundo da janela e o × aparece com o mouse em cima; o + no fim abre outra.
+fn tab_bar(w: &Win, g: &Geo, c: &Colors, pal: &Palette, pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>) {
+    let s = g.s;
+    let h = g.top - g.bar;
+    fill(pm, [g.cx, g.bar, g.cw, h], 0.0, c.tabs);
+    let (mut rects, plus) = w.tab_rects(g);
+    // Arrastando, a aba ativa segue o mouse (dentro da barra) por cima das outras.
+    let drag = w.tab_drag.as_ref().filter(|d| d.moving);
+    if let Some(d) = drag {
+        let r = &mut rects[w.cur];
+        r[0] = (d.x - d.grab).clamp(g.cx, (plus[0] - r[2]).max(g.cx));
+    }
+    let dim = rgba8(pal.dim);
+    // Divisórias entre as abas e antes do +.
+    let tw = rects[0][2];
+    for i in 1..=rects.len() {
+        fill(pm, [g.cx + i as f32 * tw - 0.5 * s, g.bar + 6.0 * s, 1.0 * s.max(1.0), h - 12.0 * s], 0.0, pal.line);
+    }
+    line(pm, g.cx, g.top - 1.0, g.cw, pal.line);
+    let order = (0..rects.len()).filter(|&i| i != w.cur).chain([w.cur]);
+    for i in order {
+        let r = rects[i];
+        let active = i == w.cur;
+        let hot = matches!(w.hot, Some(Hit::Tab(j) | Hit::TabClose(j)) if j == i);
+        if active {
+            // Sem a linha de baixo: a aba ativa emenda com a lista.
+            fill(pm, [r[0], g.bar, r[2], h], 0.0, c.pane);
+            line_v(pm, r[0], g.bar, h, pal.line);
+            line_v(pm, r[0] + r[2] - 1.0, g.bar, h, pal.line);
+            if drag.is_some_and(|d| d.out) {
+                // Solta fora da barra: vira janela nova.
+                stroke(pm, [r[0] + 1.0, g.bar + 1.0, r[2] - 2.0, h - 2.0], 5.0 * s, pal.accent, 1.5 * s);
+            }
+        } else if hot {
+            fill(pm, [r[0], g.bar, r[2], h - 1.0], 0.0, pal.hover);
+        }
+        zones.push((r, Hit::Tab(i)));
+        let close = [r[0] + 6.0 * s, g.bar + (h - 18.0 * s) / 2.0, 18.0 * s, 18.0 * s];
+        if hot && w.tab_drag.is_none() {
+            if w.hot == Some(Hit::TabClose(i)) {
+                fill(pm, close, 4.0 * s, if w.pressed == Some(Hit::TabClose(i)) { c.segment } else { pal.hover });
+            }
+            cross(pm, close[0] + close[2] / 2.0, close[1] + close[3] / 2.0, 3.5 * s, false, dim, 1.2 * s);
+        }
+        zones.push((close, Hit::TabClose(i)));
+        let pad = 28.0 * s;
+        let ink = if active { pal.ink } else { pal.dim };
+        texts.push(op(&w.tabs[i].title, Font::Body, [r[0] + pad, g.bar, (r[2] - 2.0 * pad).max(0.0), h], CENTER, ink, None));
+    }
+    // + no fim: aba nova na mesma pasta.
+    let b = [plus[0] + (plus[2] - 22.0 * s) / 2.0, g.bar + (h - 22.0 * s) / 2.0, 22.0 * s, 22.0 * s];
+    if w.hot == Some(Hit::TabNew) || w.pressed == Some(Hit::TabNew) {
+        fill(pm, b, 5.0 * s, if w.pressed == Some(Hit::TabNew) { c.segment } else { pal.hover });
+    }
+    cross(pm, b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, 5.0 * s, true, dim, 1.3 * s);
+    zones.push((plus, Hit::TabNew));
+}
+
+/// × ou + desenhado com traços (`k`: meia largura).
+fn cross(pm: &mut PixmapMut, cx: f32, cy: f32, k: f32, plus: bool, color: [u8; 4], width: f32) {
+    let mut pb = PathBuilder::new();
+    if plus {
+        pb.move_to(cx - k, cy);
+        pb.line_to(cx + k, cy);
+        pb.move_to(cx, cy - k);
+        pb.line_to(cx, cy + k);
+    } else {
+        pb.move_to(cx - k, cy - k);
+        pb.line_to(cx + k, cy + k);
+        pb.move_to(cx - k, cy + k);
+        pb.line_to(cx + k, cy - k);
+    }
+    if let Some(p) = pb.finish() {
+        let st = Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(color), &st, Transform::identity(), None);
+    }
+}
+
+/// Cor da paleta (0..1) em bytes.
+fn rgba8(c: [f32; 4]) -> [u8; 4] {
+    c.map(|v| (v * 255.0).round() as u8)
+}
+
+fn line_v(pm: &mut PixmapMut, x: f32, y: f32, h: f32, c: [u8; 4]) {
+    fill(pm, [x, y, 1.0, h], 0.0, c);
 }
 
 /// `path` cabendo em `width`: tira pastas do começo e põe "…" (o fim é o que importa).

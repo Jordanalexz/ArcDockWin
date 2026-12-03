@@ -44,8 +44,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -84,6 +84,8 @@ pub(crate) const BAR: f32 = 52.0;
 pub(crate) const STATUS: f32 = 26.0;
 /// Faixa de baixo no modo escolher (nome do arquivo, Cancelar, Abrir/Salvar).
 pub(crate) const PICK: f32 = 52.0;
+/// Barra de abas, logo abaixo da barra de ferramentas (só com duas ou mais abas).
+pub(crate) const TABS: f32 = 28.0;
 pub(crate) const HEADER: f32 = 26.0;
 pub(crate) const ROW: f32 = 24.0;
 pub(crate) const CELL_W: f32 = 104.0;
@@ -125,6 +127,10 @@ pub(crate) enum Hit {
     /// Modo escolher: Cancelar e Abrir/Salvar.
     PickCancel,
     PickOk,
+    /// Barra de abas: a aba `i`, o × dela e o botão + no fim.
+    Tab(usize),
+    TabClose(usize),
+    TabNew,
 }
 
 /// Janela escolhendo um arquivo por um diálogo Abrir/Salvar de outro app (dialogs.rs).
@@ -156,11 +162,9 @@ struct Band {
     base: HashSet<String>,
 }
 
-pub(crate) struct Win {
-    hwnd: HWND,
-    scale: f32,
-    text: Text,
-    buf: Option<crate::panel::Buffer>,
+/// Estado de uma aba: pasta, histórico, itens, seleção, rolagem, busca, vista e ordem. O que é
+/// da janela (barra lateral, tamanho, modo escolher, vigia da pasta) fica em [`Win`].
+pub(crate) struct Tab {
     folder: PathBuf,
     title: String,
     back: Vec<PathBuf>,
@@ -176,6 +180,53 @@ pub(crate) struct Win {
     sort: (Col, bool),
     scroll: f32,
     search: String,
+    error: Option<String>,
+    free: Option<u64>,
+}
+
+impl Tab {
+    fn new(folder: PathBuf, title: String, mode: Mode, sort: (Col, bool)) -> Self {
+        Tab {
+            folder,
+            title,
+            back: Vec::new(),
+            forward: Vec::new(),
+            items: Vec::new(),
+            view: Vec::new(),
+            sel: HashSet::new(),
+            anchor: None,
+            cursor: None,
+            mode,
+            sort,
+            scroll: 0.0,
+            search: String::new(),
+            error: None,
+            free: None,
+        }
+    }
+}
+
+/// Aba sendo arrastada na barra: onde o botão desceu, distância do mouse ao começo da aba,
+/// x atual, se já andou e se saiu da barra (soltar fora dela abre a aba numa janela nova).
+pub(crate) struct TabDrag {
+    x0: f32,
+    y0: f32,
+    pub(crate) grab: f32,
+    pub(crate) x: f32,
+    pub(crate) moving: bool,
+    pub(crate) out: bool,
+}
+
+pub(crate) struct Win {
+    hwnd: HWND,
+    scale: f32,
+    text: Text,
+    buf: Option<crate::panel::Buffer>,
+    /// Abas da janela (sempre pelo menos uma) e a ativa. `Win` se passa pela aba ativa
+    /// (`Deref`): `self.folder`, `self.items`, `self.sel`... são os dela.
+    tabs: Vec<Tab>,
+    cur: usize,
+    tab_drag: Option<TabDrag>,
     search_focus: bool,
     /// Caminho sendo digitado no rodapé (`None`: só mostra a pasta aberta).
     path_edit: Option<String>,
@@ -197,7 +248,7 @@ pub(crate) struct Win {
     active: bool,
     generation: u64,
     loading: bool,
-    error: Option<String>,
+    /// Vigia de mudanças da pasta da aba ativa (as de segundo plano não vigiam).
     watch: u32,
     band: Option<Band>,
     /// Botão apertado sobre um item: ponto e nome (vira arrastar se o mouse andar).
@@ -209,11 +260,23 @@ pub(crate) struct Win {
     /// O Espaço abriu ou fechou a pré-visualização: o caractere dele não vai para a busca
     /// por digitação.
     space_eaten: bool,
-    free: Option<u64>,
     /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido).
     then_select: Option<(String, bool)>,
     /// Modo escolher (diálogo Abrir/Salvar de outro app).
     pub(crate) pick: Option<Pick>,
+}
+
+impl std::ops::Deref for Win {
+    type Target = Tab;
+    fn deref(&self) -> &Tab {
+        &self.tabs[self.cur]
+    }
+}
+
+impl std::ops::DerefMut for Win {
+    fn deref_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.cur]
+    }
 }
 
 thread_local! {
@@ -223,6 +286,8 @@ thread_local! {
     static ICONS: RefCell<HashMap<IconKey, Option<Pixmap>>> = RefCell::new(HashMap::new());
     static PENDING: RefCell<shell::Pending> = RefCell::new(HashSet::new());
     static EDIT_BRUSH: RefCell<Option<HBRUSH>> = const { RefCell::new(None) };
+    /// Última janela do Finder ativada (recebe as pastas abertas de fora como aba).
+    static FRONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -383,6 +448,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let wide = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
                 let folder = PathBuf::from(String::from_utf16_lossy(wide));
                 let folder = if folder.is_dir() { folder } else { items::home() };
+                // "Abrir pastas em abas": vira aba nova na janela do Finder da frente.
+                if let Some(win) = tab_host() {
+                    with_win(win, |w| w.add_tab(folder.clone(), true));
+                    if IsIconic(win).as_bool() {
+                        let _ = ShowWindow(win, SW_RESTORE);
+                    }
+                    bring_front(win);
+                    return LRESULT(1);
+                }
                 return LRESULT(open_window(&folder, None).is_some() as isize);
             }
             if data.dwData == COPY_PICK && !data.lpData.is_null() {
@@ -396,15 +470,39 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+/// Janela que recebe as pastas abertas de fora como aba, se a opção "Abrir pastas em abas"
+/// está ligada: a última ativada, ou qualquer uma; nunca uma em modo escolher.
+fn tab_host() -> Option<HWND> {
+    // A opção muda nas Configurações do dock, em outro processo: relê o arquivo.
+    crate::config::reload();
+    if !crate::config::finder_tabs() {
+        return None;
+    }
+    let front = FRONT.get();
+    WINS.with(|w| {
+        let w = w.borrow();
+        let normal = |rc: &Rc<RefCell<Win>>| rc.try_borrow().is_ok_and(|w| w.pick.is_none());
+        let last = w.get(&front).filter(|rc| normal(rc)).map(|_| front);
+        last.or_else(|| w.iter().find(|(_, rc)| normal(rc)).map(|(&h, _)| h))
+    })
+    .map(|h| HWND(h as *mut c_void))
+}
+
 // ---- Janela ---------------------------------------------------------------------------
 
 /// Cria uma janela do Finder. `near`: janela de onde veio (a nova abre um pouco deslocada).
 fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
+    create_window(Tab::new(folder.to_path_buf(), String::new(), Mode::Icons, (Col::Name, true)), near, None)
+}
+
+/// Cria uma janela do Finder com `tab`. `at`: ponto da tela onde uma aba arrastada foi solta (a
+/// janela nasce sob o mouse); sem ele, em cascata a partir de `near` ou da última aberta.
+fn create_window(tab: Tab, near: Option<HWND>, at: Option<POINT>) -> Option<HWND> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromPoint(at.unwrap_or(pt), MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut mi);
         let (mut dpi, mut dy) = (96u32, 96u32);
@@ -416,7 +514,11 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
         let (mut x, mut y) = ((work.left + work.right - ww) / 2, (work.top + work.bottom - wh) / 2);
         // Em cascata a partir da janela de origem ou da última aberta.
         let last = near.or_else(|| WINS.with(|w| w.borrow().keys().next().map(|&h| HWND(h as *mut c_void))));
-        if let Some(prev) = last {
+        if let Some(at) = at {
+            // A barra de ferramentas da janela nova fica sob o mouse, perto de onde a aba estava.
+            x = (at.x - ((SIDE + 140.0) * s) as i32).clamp(work.left, work.right - ww);
+            y = (at.y - (BAR * s / 2.0) as i32).clamp(work.top, work.bottom - wh);
+        } else if let Some(prev) = last {
             let mut r = RECT::default();
             if GetWindowRect(prev, &mut r).is_ok() && !IsIconic(prev).as_bool() {
                 let step = (28.0 * s) as i32;
@@ -448,19 +550,9 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             scale,
             text,
             buf: None,
-            folder: PathBuf::new(),
-            title: String::new(),
-            back: Vec::new(),
-            forward: Vec::new(),
-            items: Vec::new(),
-            view: Vec::new(),
-            sel: HashSet::new(),
-            anchor: None,
-            cursor: None,
-            mode: Mode::Icons,
-            sort: (Col::Name, true),
-            scroll: 0.0,
-            search: String::new(),
+            tabs: vec![tab],
+            cur: 0,
+            tab_drag: None,
             search_focus: false,
             path_edit: None,
             path_all: false,
@@ -478,7 +570,6 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             active: true,
             generation: 0,
             loading: false,
-            error: None,
             watch: 0,
             band: None,
             press_item: None,
@@ -487,7 +578,6 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
             edit_font: None,
             typed: (String::new(), None),
             space_eaten: false,
-            free: None,
             then_select: None,
             pick: None,
         };
@@ -495,10 +585,7 @@ fn open_window(folder: &Path, near: Option<HWND>) -> Option<HWND> {
         WINS.with(|w| w.borrow_mut().insert(hwnd.0 as isize, rc.clone()));
         // Recalcula a moldura (sem a barra de título) antes de mostrar.
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        {
-            let mut w = rc.borrow_mut();
-            w.navigate(folder.to_path_buf(), false);
-        }
+        rc.borrow_mut().show_tab();
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Some(hwnd)
@@ -540,6 +627,8 @@ pub(crate) struct Geo {
     pub s: f32,
     pub w: f32,
     pub h: f32,
+    /// Fim da barra de ferramentas (abaixo dela vem a barra de abas, se houver).
+    pub bar: f32,
     /// Área de conteúdo: x, largura, topo (abaixo da barra) e base (acima do rodapé).
     pub cx: f32,
     pub cw: f32,
@@ -574,6 +663,10 @@ enum Cmd {
     DragOut(Vec<String>),
     Rename(String, String),
     NewWindow(PathBuf),
+    /// Leva a aba `i` para uma janela nova (true: sob o mouse, onde foi solta).
+    Detach(usize, bool),
+    /// Menu da aba `i` na barra de abas.
+    TabMenu(usize, POINT),
     Trash,
     SysCommand(u32),
 }
@@ -587,11 +680,12 @@ impl Win {
         let s = self.scale;
         let (w, h) = (rc.right as f32, rc.bottom as f32);
         let cx = (SIDE * s).round();
-        let top = (BAR * s).round();
+        let bar = (BAR * s).round();
+        let top = bar + if self.tabs.len() > 1 { (TABS * s).round() } else { 0.0 };
         let foot = h - if self.pick.is_some() { (PICK * s).round() } else { 0.0 };
         let bottom = foot - (STATUS * s).round();
         let first = if self.mode == Mode::List { top + (HEADER * s).round() } else { top };
-        Geo { s, w, h, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
+        Geo { s, w, h, bar, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
     }
 
     pub(crate) fn columns(&self, g: &Geo) -> usize {
@@ -687,7 +781,8 @@ impl Win {
         }
         self.cancel_rename();
         if history && !self.folder.as_os_str().is_empty() {
-            self.back.push(std::mem::take(&mut self.folder));
+            let old = std::mem::take(&mut self.folder);
+            self.back.push(old);
             self.forward.clear();
         }
         self.folder = folder;
@@ -701,6 +796,12 @@ impl Win {
         self.search_focus = false;
         self.path_edit = None;
         self.error = None;
+        self.enter();
+    }
+
+    /// Mostra a pasta da aba ativa: título, vigia de mudanças (só a aba à vista vigia) e
+    /// leitura.
+    fn enter(&mut self) {
         self.title = items::folder_title(&self.folder, &self.places);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(&self.title));
@@ -791,11 +892,13 @@ impl Win {
 
     /// Recalcula a vista (filtro, ocultos, ordem) e tira da seleção o que sumiu.
     fn rearrange(&mut self) {
-        self.view = items::arrange(&self.items, &self.search, self.show_hidden, self.sort.0, self.sort.1);
-        let visible: HashSet<&str> = self.view.iter().map(|&i| self.items[i].file.as_str()).collect();
-        self.sel.retain(|f| visible.contains(f.as_str()));
-        if self.cursor.as_deref().is_some_and(|c| !visible.contains(c)) {
-            self.cursor = None;
+        let hidden = self.show_hidden;
+        let t = &mut **self;
+        t.view = items::arrange(&t.items, &t.search, hidden, t.sort.0, t.sort.1);
+        let visible: HashSet<&str> = t.view.iter().map(|&i| t.items[i].file.as_str()).collect();
+        t.sel.retain(|f| visible.contains(f.as_str()));
+        if t.cursor.as_deref().is_some_and(|c| !visible.contains(c)) {
+            t.cursor = None;
         }
         self.clamp_scroll();
     }
@@ -811,13 +914,19 @@ impl Win {
         self.clamp_scroll();
     }
 
-    /// Abre o item: pasta navega, arquivo abre no programa dele.
+    /// Abre o item: pasta navega (com Ctrl, abre numa aba nova em segundo plano), arquivo abre
+    /// no programa dele.
     fn open_pos(&mut self, pos: usize) -> Option<Cmd> {
+        self.open_item(pos, key_down(VK_CONTROL.0))
+    }
+
+    fn open_item(&mut self, pos: usize, new_tab: bool) -> Option<Cmd> {
         let e = self.entry(pos).clone();
         let path = e.path(&self.folder);
         if e.dir {
-            if key_down(VK_CONTROL.0) {
-                return Some(Cmd::NewWindow(path));
+            if new_tab && self.pick.is_none() {
+                self.add_tab(path, false);
+                return None;
             }
             self.navigate(path, true);
             None
@@ -827,6 +936,183 @@ impl Win {
         } else {
             Some(Cmd::Open(path))
         }
+    }
+
+    // ---- Abas -------------------------------------------------------------------------------
+
+    /// Abre `folder` numa aba nova no fim da barra; `show`: passa para ela (senão fica em
+    /// segundo plano, sem ler a pasta até ser vista). A vista e a ordem vêm da aba atual. Não
+    /// vale no modo escolher.
+    fn add_tab(&mut self, folder: PathBuf, show: bool) {
+        if self.pick.is_some() {
+            return;
+        }
+        // A barra de abas pode aparecer e empurrar a lista: a caixa de renomear ficaria fora.
+        self.cancel_rename();
+        let title = items::folder_title(&folder, &self.places);
+        let tab = Tab::new(folder, title, self.mode, self.sort);
+        self.tabs.push(tab);
+        if show {
+            self.cur = self.tabs.len() - 1;
+            self.show_tab();
+        }
+        self.clamp_scroll();
+        self.redraw();
+    }
+
+    /// Passa para a aba `i`.
+    fn switch_tab(&mut self, i: usize) {
+        if i != self.cur && i < self.tabs.len() {
+            self.cur = i;
+            self.show_tab();
+        }
+    }
+
+    /// Ctrl+Tab (+1) e Ctrl+Shift+Tab (-1), dando a volta.
+    fn cycle_tab(&mut self, step: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 1 {
+            self.switch_tab((self.cur as isize + step).rem_euclid(n) as usize);
+        }
+    }
+
+    /// A aba ativa mudou: larga o que era da outra (edições, arrasto, busca por digitação),
+    /// passa o vigia para a pasta desta e relê (ela pode ter mudado enquanto estava escondida).
+    fn show_tab(&mut self) {
+        self.cancel_rename();
+        self.path_edit = None;
+        self.search_focus = false;
+        self.band = None;
+        self.press_item = None;
+        self.then_select = None;
+        self.typed = (String::new(), None);
+        self.hot = None;
+        self.enter();
+    }
+
+    /// Tira a aba `i` da janela (as outras continuam). `None` se é a única.
+    fn take_tab(&mut self, i: usize) -> Option<Tab> {
+        if self.tabs.len() < 2 || i >= self.tabs.len() {
+            return None;
+        }
+        self.cancel_rename();
+        let tab = self.tabs.remove(i);
+        self.hot = None;
+        self.pressed = None;
+        if i < self.cur {
+            self.cur -= 1;
+        } else if i == self.cur {
+            // Fica a da direita (ou a da esquerda, se era a última).
+            self.cur = i.min(self.tabs.len() - 1);
+            self.show_tab();
+        }
+        self.clamp_scroll();
+        self.redraw();
+        Some(tab)
+    }
+
+    /// Fecha a aba `i`; a última fecha a janela.
+    fn close_tab(&mut self, i: usize) -> Option<Cmd> {
+        if self.tabs.len() < 2 {
+            return Some(Cmd::SysCommand(SC_CLOSE));
+        }
+        self.take_tab(i);
+        None
+    }
+
+    /// Fecha todas as abas menos a `i`.
+    fn close_other_tabs(&mut self, i: usize) {
+        if i >= self.tabs.len() || self.tabs.len() < 2 {
+            return;
+        }
+        self.cancel_rename();
+        let keep = self.tabs.swap_remove(i);
+        let changed = i != self.cur;
+        self.tabs = vec![keep];
+        self.cur = 0;
+        self.hot = None;
+        self.pressed = None;
+        if changed {
+            self.show_tab();
+        }
+        self.clamp_scroll();
+        self.redraw();
+    }
+
+    /// Retângulos das abas na barra e do botão + no fim. As abas dividem a largura por igual.
+    pub(crate) fn tab_rects(&self, g: &Geo) -> (Vec<[f32; 4]>, [f32; 4]) {
+        let h = g.top - g.bar;
+        let plus = [g.w - h - 8.0 * g.s, g.bar, h + 8.0 * g.s, h];
+        let n = self.tabs.len().max(1);
+        let tw = ((plus[0] - g.cx) / n as f32).max(1.0);
+        ((0..n).map(|i| [g.cx + i as f32 * tw, g.bar, tw, h]).collect(), plus)
+    }
+
+    /// Arrastando a aba: reordena enquanto o mouse está na barra; longe dela (acima ou abaixo),
+    /// marca para virar janela nova ao soltar.
+    fn drag_tab(&mut self, x: f32, y: f32) {
+        let Some(d) = &self.tab_drag else { return };
+        let s = self.scale;
+        if !d.moving && (x - d.x0).abs() < 4.0 * s && (y - d.y0).abs() < 4.0 * s {
+            return;
+        }
+        let grab = d.grab;
+        let g = self.geo();
+        let out = y < g.bar - 24.0 * s || y > g.top + 24.0 * s;
+        if !out {
+            let (rects, _) = self.tab_rects(&g);
+            let tw = rects[0][2];
+            let target = ((x - grab - g.cx) / tw + 0.5).floor().clamp(0.0, (self.tabs.len() - 1) as f32) as usize;
+            if target != self.cur {
+                let tab = self.tabs.remove(self.cur);
+                self.tabs.insert(target, tab);
+                self.cur = target;
+            }
+        }
+        if let Some(d) = &mut self.tab_drag {
+            d.moving = true;
+            d.out = out;
+            d.x = x;
+        }
+        // Os índices de `Hit::Tab` andaram.
+        self.hot = None;
+        self.pressed = None;
+        self.redraw();
+    }
+
+    /// Clique do meio: numa aba, fecha; numa pasta (lista ou barra lateral), abre numa aba nova
+    /// em segundo plano.
+    fn middle_click(&mut self, x: f32, y: f32) -> Option<Cmd> {
+        if self.pick.is_some() {
+            return None;
+        }
+        let folder = match self.zone_at(x, y) {
+            Some(Hit::Tab(i) | Hit::TabClose(i)) => return self.close_tab(i),
+            Some(Hit::Place(i)) => self.places.get(i).map(|p| p.path.clone()),
+            Some(_) => None,
+            None => self.item_at(x, y).map(|p| self.entry(p)).filter(|e| e.dir).map(|e| e.path(&self.folder)),
+        };
+        if let Some(f) = folder {
+            self.add_tab(f, false);
+        }
+        None
+    }
+
+    /// "Abrir em nova aba" no menu de contexto: só pastas, fora do modo escolher. Devolve o
+    /// texto e as pastas.
+    fn tabs_action(&self, names: &[String]) -> Option<(String, Vec<PathBuf>)> {
+        if self.pick.is_some() || names.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let e = self.items.iter().find(|e| &e.file == name)?;
+            if !e.dir {
+                return None;
+            }
+            out.push(e.path(&self.folder));
+        }
+        Some((tr(if out.len() == 1 { "Abrir em nova aba" } else { "Abrir em novas abas" }), out))
     }
 
     // ---- Seleção e teclado ---------------------------------------------------------------
@@ -1068,6 +1354,12 @@ impl Win {
                 self.search_focus = true;
             } else if hit == Hit::Thumb {
                 self.thumb_drag = Some((y, self.scroll));
+            } else if let Hit::Tab(i) = hit {
+                // A aba ativa muda já ao apertar; andando com o botão apertado, ela é arrastada.
+                self.switch_tab(i);
+                let g = self.geo();
+                let left = self.tab_rects(&g).0[self.cur][0];
+                self.tab_drag = Some(TabDrag { x0: x, y0: y, grab: x - left, x, moving: false, out: false });
             }
             self.pressed = Some(hit);
             self.redraw();
@@ -1112,6 +1404,15 @@ impl Win {
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) -> Option<Cmd> {
+        if self.tab_drag.is_some() {
+            // O botão foi solto sem a janela saber (captura perdida): o arrasto acabou.
+            if !key_down(VK_LBUTTON.0) {
+                self.tab_drag = None;
+            } else {
+                self.drag_tab(x, y);
+                return None;
+            }
+        }
         if let Some((px, py, _)) = &self.press_item
             && ((x - px).abs() > 5.0 || (y - py).abs() > 5.0)
         {
@@ -1189,6 +1490,14 @@ impl Win {
         }
         self.thumb_drag = None;
         self.band = None;
+        // Aba solta longe da barra: vai para uma janela nova.
+        if let Some(d) = self.tab_drag.take()
+            && d.moving
+        {
+            self.pressed = None;
+            self.redraw();
+            return (d.out && self.tabs.len() > 1).then_some(Cmd::Detach(self.cur, true));
+        }
         if let Some((_, _, file)) = self.press_item.take()
             && !key_down(VK_SHIFT.0)
         {
@@ -1218,7 +1527,12 @@ impl Win {
             Hit::Forward => self.go_forward(),
             Hit::ViewIcons => self.set_mode(Mode::Icons),
             Hit::ViewList => self.set_mode(Mode::List),
-            Hit::Search | Hit::Thumb | Hit::Path => {}
+            Hit::Search | Hit::Thumb | Hit::Path | Hit::Tab(_) => {}
+            Hit::TabClose(i) => return self.close_tab(i),
+            Hit::TabNew => {
+                let folder = self.folder.clone();
+                self.add_tab(folder, true);
+            }
             Hit::PathCopy => {
                 let text = self.path_edit.clone().unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
                 crate::launcher::copy_text(&text);
@@ -1230,7 +1544,12 @@ impl Win {
             Hit::Place(i) => {
                 if let Some(p) = self.places.get(i) {
                     let path = p.path.clone();
-                    self.navigate(path, true);
+                    // Ctrl+clique: numa aba nova, em segundo plano.
+                    if key_down(VK_CONTROL.0) && self.pick.is_none() {
+                        self.add_tab(path, false);
+                    } else {
+                        self.navigate(path, true);
+                    }
                 }
             }
             Hit::Eject(i) => {
@@ -1342,7 +1661,18 @@ impl Win {
                 None
             }
             v if ctrl && v == b'N' as u16 => Some(Cmd::NewWindow(self.folder.clone())),
-            v if ctrl && v == b'W' as u16 => Some(Cmd::SysCommand(SC_CLOSE)),
+            // Ctrl+T: aba nova na mesma pasta (no modo escolher não há abas).
+            v if ctrl && v == b'T' as u16 => {
+                let folder = self.folder.clone();
+                self.add_tab(folder, true);
+                None
+            }
+            // Ctrl+W fecha a aba; a última fecha a janela.
+            v if ctrl && v == b'W' as u16 => self.close_tab(self.cur),
+            v if ctrl && v == VK_TAB.0 => {
+                self.cycle_tab(if shift { -1 } else { 1 });
+                None
+            }
             v if ctrl && v == b'F' as u16 => {
                 self.search_focus = true;
                 None
@@ -1374,7 +1704,7 @@ impl Win {
                 self.go_up();
                 None
             }
-            v if ctrl && v == VK_DOWN.0 => self.cursor.as_deref().and_then(|c| self.pos_of(c)).and_then(|p| self.open_pos(p)),
+            v if ctrl && v == VK_DOWN.0 => self.cursor.as_deref().and_then(|c| self.pos_of(c)).and_then(|p| self.open_item(p, false)),
             v if v == VK_F2.0 => {
                 self.start_rename();
                 None
@@ -1807,12 +2137,18 @@ fn run(hwnd: HWND, cmd: Cmd) {
     let Some(folder) = with_win(hwnd, |w| w.folder.clone()) else { return };
     match cmd {
         Cmd::Menu(names, pt, extended) => {
-            let fav = with_win(hwnd, |w| w.favorite_action(&names)).flatten();
-            match shell::show_menu(hwnd, &folder, &names, pt, extended, fav.as_ref().map(|f| f.0.as_str())) {
+            let (tabs, fav) = with_win(hwnd, |w| (w.tabs_action(&names), w.favorite_action(&names))).unwrap_or_default();
+            // Itens do Finder no topo do menu: "Abrir em nova aba" e depois o dos Favoritos.
+            let extra: Vec<String> = tabs.iter().map(|t| t.0.clone()).chain(fav.iter().map(|f| f.0.clone())).collect();
+            match shell::show_menu(hwnd, &folder, &names, pt, extended, &extra) {
                 shell::MenuResult::Rename => {
                     with_win(hwnd, |w| w.start_rename());
                 }
-                shell::MenuResult::Extra => {
+                shell::MenuResult::Extra(0) if tabs.is_some() => {
+                    let paths = tabs.map(|t| t.1).unwrap_or_default();
+                    with_win(hwnd, |w| paths.into_iter().for_each(|p| w.add_tab(p, false)));
+                }
+                shell::MenuResult::Extra(_) => {
                     if let Some((_, add, paths)) = fav {
                         if add {
                             items::add_favorites(&paths);
@@ -1845,6 +2181,30 @@ fn run(hwnd: HWND, cmd: Cmd) {
         }
         Cmd::NewWindow(path) => {
             open_window(&path, Some(hwnd));
+        }
+        Cmd::Detach(i, under_mouse) => {
+            let Some(tab) = with_win(hwnd, |w| w.take_tab(i)).flatten() else { return };
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            create_window(tab, Some(hwnd), under_mouse.then_some(pt));
+            return;
+        }
+        Cmd::TabMenu(i, pt) => {
+            let labels = [tr("Fechar aba"), tr("Fechar outras abas"), tr("Mover aba para nova janela")];
+            match shell::simple_menu(hwnd, &labels, pt) {
+                Some(0) => {
+                    if let Some(c) = with_win(hwnd, |w| w.close_tab(i)).flatten() {
+                        run(hwnd, c);
+                    }
+                }
+                Some(1) => {
+                    with_win(hwnd, |w| w.close_other_tabs(i));
+                }
+                Some(2) => run(hwnd, Cmd::Detach(i, false)),
+                _ => {}
+            }
         }
         Cmd::Trash => unsafe {
             let _ = windows::Win32::UI::Shell::ShellExecuteW(
@@ -2061,6 +2421,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_ACTIVATE => {
+                if (wp.0 & 0xffff) != 0 {
+                    FRONT.set(hwnd.0 as isize);
+                }
                 let edit = with_win(hwnd, |w| {
                     w.active = (wp.0 & 0xffff) != 0;
                     w.redraw();
@@ -2145,7 +2508,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             w.anchor = Some(file.clone());
                         }
                         w.cursor = Some(file);
-                    } else if y >= BAR * w.scale && x >= SIDE * w.scale {
+                    } else if y >= w.geo().top && x >= SIDE * w.scale {
                         w.sel.clear();
                     }
                     w.redraw();
@@ -2166,8 +2529,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let mut c = pt;
                         let _ = ScreenToClient(hwnd, &mut c);
                         // Na barra lateral: só os favoritos do usuário têm menu.
-                        if let Some(Hit::Place(i)) = w.zone_at(c.x as f32, c.y as f32) {
-                            return (w.user_from..w.cloud_from).contains(&i).then_some(Cmd::PlaceMenu(i, pt));
+                        match w.zone_at(c.x as f32, c.y as f32) {
+                            Some(Hit::Place(i)) => return (w.user_from..w.cloud_from).contains(&i).then_some(Cmd::PlaceMenu(i, pt)),
+                            Some(Hit::Tab(i) | Hit::TabClose(i)) => return Some(Cmd::TabMenu(i, pt)),
+                            _ => {}
                         }
                         if (c.x as f32) < g.cx || (c.y as f32) < g.top || (c.y as f32) >= g.bottom {
                             return None;
@@ -2177,6 +2542,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })
                 .flatten();
                 if let Some(c) = cmd {
+                    run(hwnd, c);
+                }
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(c) = with_win(hwnd, |w| w.middle_click(x, y)).flatten() {
                     run(hwnd, c);
                 }
                 LRESULT(0)

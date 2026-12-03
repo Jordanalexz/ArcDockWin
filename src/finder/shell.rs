@@ -129,13 +129,14 @@ pub fn menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 pub enum MenuResult {
     None,
     Rename,
-    /// O item do Finder posto no topo do menu (`extra`).
-    Extra,
+    /// O item `i` do Finder posto no topo do menu (`extra`).
+    Extra(usize),
 }
 
-/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha. `extra`: item do
-/// próprio Finder no topo ("Adicionar aos Favoritos"), separado dos do Windows.
-pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool, extra: Option<&str>) -> MenuResult {
+/// Mostra o menu de contexto do Windows em `pt` (tela) e executa a escolha. `extra`: itens do
+/// próprio Finder no topo ("Abrir em nova aba", "Adicionar aos Favoritos"), separados dos do
+/// Windows.
+pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended: bool, extra: &[String]) -> MenuResult {
     let Some(cm) = context_menu(hwnd, path, names) else { return MenuResult::None };
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
@@ -146,19 +147,20 @@ pub fn show_menu(hwnd: HWND, path: &Path, names: &[String], pt: POINT, extended:
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
-        let mut at = 0;
-        if let Some(text) = extra {
-            let _ = AppendMenuW(menu, MF_STRING, EXTRA as usize, &HSTRING::from(text));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            at = 2;
+        for (i, text) in extra.iter().enumerate() {
+            let _ = AppendMenuW(menu, MF_STRING, EXTRA as usize + i, &HSTRING::from(text.as_str()));
         }
+        if !extra.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let at = if extra.is_empty() { 0 } else { extra.len() as u32 + 1 };
         let mut result = MenuResult::None;
         if cm.QueryContextMenu(menu, at, FIRST, LAST, flags).is_ok() {
             OPEN_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as u32;
             OPEN_MENU.with(|m| *m.borrow_mut() = None);
-            if cmd == EXTRA {
-                result = MenuResult::Extra;
+            if cmd >= EXTRA {
+                result = MenuResult::Extra((cmd - EXTRA) as usize);
             } else if cmd >= FIRST {
                 let id = (cmd - FIRST) as usize;
                 if verb(&cm, id).as_deref() == Some("rename") {
