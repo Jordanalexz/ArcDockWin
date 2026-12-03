@@ -440,3 +440,8 @@ Buscar:	Search:
 Este PC	This PC
 Pasta	Folder
 Pasta acima (Ctrl+↑)	Enclosing folder (Ctrl+↑)
+Botões estilo Mac nas janelas	Mac-style buttons on windows
+Fechar, minimizar e ampliar à esquerda, como no Mac	Close, minimize and zoom on the left, like on a Mac
+# Programas que não recebem os botões estilo Mac do ArcDockWin.	# Programs that don't get ArcDockWin's Mac-style buttons.
+# Um por linha: o nome do .exe (ex.: notepad.exe) ou um trecho do caminho (ex.: \jogos\).	# One per line: the .exe name (e.g. notepad.exe) or part of the path (e.g. \games\).
+# Linhas começando com # são ignoradas. Vale para programas abertos depois de salvar.	# Lines starting with # are ignored. Applies to programs opened after saving.

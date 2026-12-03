@@ -695,6 +695,27 @@ pub fn set_mac_alerts(on: bool) {
     set_flag("mac_alerts", on);
 }
 
+/// Botões estilo Mac (semáforo) nas janelas dos outros programas. Desligado por padrão: o
+/// recurso injeta uma DLL nos programas.
+pub fn mac_buttons() -> bool {
+    get("mac_buttons").is_some_and(|v| v == "1")
+}
+
+pub fn set_mac_buttons(on: bool) {
+    set_flag("mac_buttons", on);
+}
+
+/// Opção de segurança para testes, sem interface: `mac_buttons_only=notepad.exe,mspaint.exe`.
+/// Não vazia, só esses .exe recebem a DLL. Em minúsculas.
+pub fn mac_buttons_only() -> Vec<String> {
+    get("mac_buttons_only")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Iniciar com o Windows.
 pub fn autostart() -> bool {
     flag("autostart")

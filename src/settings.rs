@@ -91,6 +91,7 @@ enum Opt {
     FinderTabs,
     MacAltTab,
     MacAlerts,
+    MacButtons,
     AutoUpdate,
     Terminal,
 }
@@ -370,6 +371,10 @@ fn toggle(o: Opt) {
         Opt::MacAlerts => {
             config::set_mac_alerts(!config::mac_alerts());
             crate::alerts::config_changed();
+        }
+        Opt::MacButtons => {
+            config::set_mac_buttons(!config::mac_buttons());
+            crate::macbuttons::config_changed();
         }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
@@ -656,6 +661,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Alertas no estilo Mac",
                     "Segure Shift para ver a caixa original",
                     config::mac_alerts(),
+                ),
+                Row::ToggleSub(
+                    Opt::MacButtons,
+                    "Botões estilo Mac nas janelas",
+                    "Fechar, minimizar e ampliar à esquerda, como no Mac",
+                    config::mac_buttons(),
                 ),
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),

@@ -415,3 +415,8 @@ Buscar:	搜尋：
 Este PC	本機
 Pasta	資料夾
 Pasta acima (Ctrl+↑)	上層資料夾 (Ctrl+↑)
+Botões estilo Mac nas janelas	視窗使用 Mac 風格按鈕
+Fechar, minimizar e ampliar à esquerda, como no Mac	關閉、最小化與縮放按鈕移到左側，就像 Mac
+# Programas que não recebem os botões estilo Mac do ArcDockWin.	# 不套用 ArcDockWin Mac 風格按鈕的程式。
+# Um por linha: o nome do .exe (ex.: notepad.exe) ou um trecho do caminho (ex.: \jogos\).	# 每行一個：.exe 名稱（例如 notepad.exe）或路徑片段（例如 \games\）。
+# Linhas começando com # são ignoradas. Vale para programas abertos depois de salvar.	# 以 # 開頭的行會被忽略。儲存後開啟的程式才會套用。

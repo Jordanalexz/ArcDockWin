@@ -30,6 +30,7 @@ mod iconstyle;
 mod keyboard;
 mod launcher;
 mod log;
+mod macbuttons;
 mod media;
 mod minidock;
 mod minimize;
@@ -2149,6 +2150,7 @@ fn main() -> windows::core::Result<()> {
         }
         switcher::config_changed();
         alerts::init();
+        macbuttons::config_changed();
         launcher::preload();
         autostart();
         update::start(main_hwnd);
@@ -2241,6 +2243,7 @@ unsafe fn teardown() {
     finder::explorer::shutdown();
     finder::dialogs::shutdown();
     alerts::shutdown();
+    macbuttons::shutdown();
     wallpaper::shutdown();
     panel::close();
     let docks = DOCKS.with(|d| d.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
