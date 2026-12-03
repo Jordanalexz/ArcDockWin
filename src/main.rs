@@ -14,6 +14,7 @@ mod finder;
 mod bluetooth;
 mod brightness;
 mod calendar;
+mod clipboard;
 mod usage;
 mod glass;
 mod hotcorners;

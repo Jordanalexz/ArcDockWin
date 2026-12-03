@@ -366,6 +366,8 @@ pub enum Module {
     /// Dynamic Island: pílula ao lado do relógio com a mídia tocando e o volume quando muda;
     /// desligada por padrão.
     Island,
+    /// Histórico da área de transferência (as últimas cópias); desligado por padrão.
+    Clipboard,
 }
 
 /// Zona da barra: a ordem dos módulos vale dentro de cada uma.
@@ -398,7 +400,7 @@ impl Zone {
 }
 
 impl Module {
-    pub const ALL: [Module; 10] = [
+    pub const ALL: [Module; 11] = [
         Module::Stats,
         Module::Clock,
         Module::Tray,
@@ -409,6 +411,7 @@ impl Module {
         Module::Keyboard,
         Module::Power,
         Module::Island,
+        Module::Clipboard,
     ];
 
     fn key(self) -> &'static str {
@@ -423,6 +426,7 @@ impl Module {
             Module::Keyboard => "keyboard",
             Module::Power => "power",
             Module::Island => "island",
+            Module::Clipboard => "clipboard",
         }
     }
 
@@ -439,6 +443,7 @@ impl Module {
             Module::Keyboard => "Idioma do teclado",
             Module::Power => "Bateria e energia",
             Module::Island => "Dynamic Island",
+            Module::Clipboard => "Histórico da área de transferência",
         }
     }
 
@@ -452,6 +457,7 @@ impl Module {
             Module::Keyboard => "Teclado",
             Module::Power => "Energia",
             Module::Island => "Island",
+            Module::Clipboard => "Cópias",
             m => m.label(),
         }
     }
@@ -466,7 +472,7 @@ impl Module {
             Module::Desktop => (Zone::Right, 2),
             Module::Island => (Zone::Center, 1),
             // Depois da bandeja e antes da Central, como na barra de tarefas do Windows.
-            Module::Claude | Module::Codex | Module::Keyboard | Module::Power => (Zone::Right, 0),
+            Module::Claude | Module::Codex | Module::Keyboard | Module::Power | Module::Clipboard => (Zone::Right, 0),
         }
     }
 }
@@ -500,7 +506,7 @@ pub fn modules() -> Vec<Slot> {
         .map(|(i, m)| {
             let legacy_on = match m {
                 Module::Stats => legacy,
-                Module::Claude | Module::Codex | Module::Island => false,
+                Module::Claude | Module::Codex | Module::Island | Module::Clipboard => false,
                 _ => true,
             };
             let (zone, order, on) = parse_slot(m, get(&format!("mod.{}", m.key())).as_deref(), legacy_on);
