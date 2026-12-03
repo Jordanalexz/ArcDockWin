@@ -27,6 +27,7 @@ mod keyboard;
 mod launcher;
 mod log;
 mod media;
+mod minidock;
 mod minimize;
 mod notify;
 mod panel;
@@ -143,6 +144,8 @@ struct Dock {
     apps: Vec<App>,
     /// Downloads e Lixeira, na ponta direita depois de um separador (stacks.rs).
     stacks: stacks::Stacks,
+    /// Janelas minimizadas, antes da Lixeira (minidock.rs).
+    shelf: minidock::Shelf,
     pixmap: Pixmap,
     memdc: HDC,
     dib: HGDIOBJ,
@@ -209,6 +212,7 @@ impl Dock {
                 glass_fx: glass::Glass::new(glass, m.radius).ok(),
                 apps: apps::load_pinned(icon_size),
                 stacks: stacks::Stacks::new(icon_size),
+                shelf: minidock::Shelf::new(glass),
                 icon_size,
                 icons_mtime: icons_mtime(),
                 m,
@@ -257,7 +261,7 @@ impl Dock {
     /// Com o Iniciar na ponta direita: fixados | abertos | Iniciar | pilhas; no meio dos
     /// fixados, só os separadores escolhidos pelo usuário em volta dele.
     fn seps(&self) -> Vec<usize> {
-        let more = self.apps.len() > 1 || !self.stack_items().is_empty();
+        let more = self.apps.len() > 1 || self.tail_len() > 0;
         let start = self.apps.iter().position(|a| a.source == apps::START).filter(|_| more).and_then(|i| {
             if i == 0 {
                 Some(0)
@@ -267,7 +271,7 @@ impl Dock {
                 None
             }
         });
-        let stacks = self.apps.len().checked_sub(1).filter(|_| !self.stack_items().is_empty());
+        let stacks = self.apps.len().checked_sub(1).filter(|_| self.tail_len() > 0);
         // Separadores escolhidos pelo usuário (`---` no pinned.txt), menos depois do último item.
         let custom = self
             .apps
@@ -281,9 +285,139 @@ impl Dock {
         seps
     }
 
-    /// Quantos itens o dock desenha (apps e pilhas).
+    /// Quantos itens o dock desenha (apps, pilhas e janelas minimizadas).
     fn count(&self) -> usize {
-        self.apps.len() + self.stack_items().len()
+        self.apps.len() + self.tail_len()
+    }
+
+    /// Itens depois dos apps: pilhas e janelas minimizadas.
+    fn tail_len(&self) -> usize {
+        self.stack_items().len() + self.shelf.items.len()
+    }
+
+    /// Índice da primeira janela minimizada: antes da Lixeira (se ela aparece).
+    fn mini_at(&self) -> usize {
+        self.apps.len() + self.stack_items().len() - usize::from(config::show_trash())
+    }
+
+    /// Janela minimizada no índice `i` (posição em `shelf.items`).
+    fn mini_index(&self, i: usize) -> Option<usize> {
+        let k = i.checked_sub(self.mini_at())?;
+        (k < self.shelf.items.len()).then_some(k)
+    }
+
+    /// Pilha no índice `i` (posição em `stack_items`).
+    fn stack_index(&self, i: usize) -> Option<usize> {
+        let t = i.checked_sub(self.apps.len())?;
+        let (m, n) = (self.mini_at() - self.apps.len(), self.shelf.items.len());
+        if t < m {
+            Some(t)
+        } else if t < m + n {
+            None
+        } else {
+            Some(t - n)
+        }
+    }
+
+    /// Quanto cada item ocupa: 1, menos as janelas minimizadas entrando ou saindo.
+    fn weights(&self) -> Vec<f32> {
+        let mut w = vec![1.0; self.count()];
+        let at = self.mini_at();
+        for (k, m) in self.shelf.items.iter().enumerate() {
+            w[at + k] = m.grow;
+        }
+        w
+    }
+
+    /// Acerta as janelas minimizadas mostradas: as dos apps do dock que voltam neste monitor
+    /// (com a opção ligada). `just`: acabou de minimizar. Retorna true se mudou.
+    fn sync_minis(&mut self, just: Option<HWND>) -> bool {
+        let wins: Vec<HWND> = if config::dock_minimized() {
+            self.apps.iter().flat_map(|a| a.windows.iter().copied()).collect()
+        } else {
+            Vec::new()
+        };
+        let all = config::dock_all_monitors();
+        let monitor = self.monitor;
+        let wanted: Vec<HWND> =
+            minidock::ordered(&wins, just).into_iter().filter(|&h| !all || minidock::home_monitor(h) == monitor).collect();
+        let apps = &self.apps;
+        self.shelf.sync(&wanted, |h| apps.iter().find(|a| a.windows.contains(&h)).and_then(|a| a.icon.clone()))
+    }
+
+    /// Retângulos das miniaturas (coordenadas da janela do dock) para `slots`.
+    fn mini_rects(&self, slots: &[render::Slot]) -> Vec<RECT> {
+        let at = self.mini_at();
+        let Some((_, _, _, b)) = render::box_rect(slots, &self.m, self.pixmap.height() as f32) else {
+            return Vec::new();
+        };
+        let bottom = b as f32 - self.m.pad;
+        self.shelf
+            .items
+            .iter()
+            .enumerate()
+            .map(|(k, m)| {
+                slots.get(at + k).map_or_else(RECT::default, |s| {
+                    let (l, t, r, b) = render::mini_rect(s, bottom, m.aspect);
+                    RECT { left: l.round() as i32, top: t.round() as i32, right: r.round() as i32, bottom: b.round() as i32 }
+                })
+            })
+            .collect()
+    }
+
+    /// Põe as miniaturas no lugar (janela por baixo do dock).
+    fn place_minis(&mut self, slots: &[render::Slot]) {
+        if self.shelf.items.is_empty() {
+            self.shelf.hide();
+            return;
+        }
+        let rects = self.mini_rects(slots);
+        let radius = slots.get(self.mini_at()).map_or(0.0, render::mini_radius).round() as i32;
+        let pos = POINT { x: self.pos.x, y: self.pos.y + self.offset() };
+        let size = SIZE { cx: self.pixmap.width() as i32, cy: self.pixmap.height() as i32 };
+        self.shelf.place(self.hwnd, pos, size, &rects, radius);
+    }
+
+    /// Clique numa janela minimizada: fecha o espaço dela e devolve a janela e o retângulo da
+    /// miniatura na tela (de onde o restaurar começa).
+    fn mini_click(&mut self, x: f32) -> Option<(HWND, RECT)> {
+        let i = self.hit(x)?;
+        let k = self.mini_index(i)?;
+        let r = *self.mini_rects(&self.slots()).get(k)?;
+        let (dx, dy) = (self.pos.x, self.pos.y + self.offset());
+        let win = self.shelf.items[k].win;
+        self.shelf.close(win);
+        self.start_anim();
+        Some((win, RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }))
+    }
+
+    /// Destino da animação de minimizar com as janelas minimizadas no dock: a miniatura da
+    /// janela (a que já existe ou a que vai entrar no fim), com o dock em repouso.
+    fn mini_target(&self, win: HWND) -> Option<RECT> {
+        let at = self.mini_at();
+        let mut w = self.weights();
+        for (k, m) in self.shelf.items.iter().enumerate() {
+            w[at + k] = m.target;
+        }
+        let k = match self.shelf.items.iter().position(|m| m.win == win) {
+            Some(k) => k,
+            None => {
+                w.insert(at + self.shelf.items.len(), 1.0);
+                self.shelf.items.len()
+            }
+        };
+        w[at + k] = 1.0;
+        let slots = render::layout(&w, &self.seps(), self.pixmap.width() as f32, &self.m, self.mx, 0.0);
+        let (_, _, _, b) = render::box_rect(&slots, &self.m, self.pixmap.height() as f32)?;
+        let aspect = self.shelf.items.get(k).filter(|m| m.win == win).map_or_else(|| minidock::aspect(win), |m| m.aspect);
+        let (l, t, r, b) = render::mini_rect(slots.get(at + k)?, b as f32 - self.m.pad, aspect);
+        let (dx, dy) = (self.pos.x, self.pos.y);
+        Some(RECT {
+            left: dx + l.round() as i32,
+            top: dy + t.round() as i32,
+            right: dx + r.round() as i32,
+            bottom: dy + b.round() as i32,
+        })
     }
 
     /// Pilhas da ponta direita: Downloads e depois a Lixeira, sempre a última
@@ -336,6 +470,10 @@ impl Dock {
             self.stacks = stacks::Stacks::new(size);
         }
         self.glass_rect = None;
+        self.shelf.hide();
+        if self.sync_minis(None) {
+            self.start_anim();
+        }
         self.appbar_sync();
         self.edge_tick();
         self.redraw();
@@ -385,12 +523,12 @@ impl Dock {
 
     fn slots(&self) -> Vec<render::Slot> {
         let w = self.pixmap.width() as f32;
-        render::layout(self.count(), &self.seps(), w, &self.m, self.mx, self.hover)
+        render::layout(&self.weights(), &self.seps(), w, &self.m, self.mx, self.hover)
     }
 
     /// Pilha (source) sob o índice `i` e o ponto acima do ícone, se `i` for uma pilha.
     fn stack_at(&self, i: usize) -> Option<(String, POINT)> {
-        let s = self.stack_items().get(i.checked_sub(self.apps.len())?)?;
+        let s = self.stack_items().get(self.stack_index(i)?)?;
         Some((s.source.clone(), self.menu_anchor(i)?))
     }
 
@@ -420,7 +558,12 @@ impl Dock {
             apps::reload_icons(&mut self.apps, self.icon_size);
         }
         let stacks = self.stacks.refresh(icons_changed, trash);
-        (apps && apps::refresh(&mut self.apps, self.icon_size)) || icons_changed || stacks
+        let changed = (apps && apps::refresh(&mut self.apps, self.icon_size)) || icons_changed || stacks;
+        let minis = self.sync_minis(None);
+        if minis {
+            self.start_anim();
+        }
+        changed || minis
     }
 
     /// Deslocamento vertical atual da animação de esconder.
@@ -442,9 +585,15 @@ impl Dock {
         }
         let fg = HWND(LAST_FG.load(Ordering::Relaxed) as *mut c_void);
         let focus = self.apps.iter().position(|a| a.windows.contains(&fg));
-        let items: Vec<&App> = self.apps.iter().chain(visible_stacks(&self.stacks.items)).collect();
+        // Apps, Downloads, janelas minimizadas e a Lixeira.
+        let split = self.mini_at() - self.apps.len();
+        let stacks = visible_stacks(&self.stacks.items);
+        let mut items: Vec<render::Item> = self.apps.iter().chain(&stacks[..split]).map(render::Item::App).collect();
+        items.extend(self.shelf.items.iter().map(|m| render::Item::Mini { icon: m.icon.as_ref(), aspect: m.aspect }));
+        items.extend(stacks[split..].iter().map(render::Item::App));
         render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus, self.animating);
         self.update_glass(render::box_rect(&slots, &self.m, self.pixmap.height() as f32));
+        self.place_minis(&slots);
 
         // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
         let src = self.pixmap.data();
@@ -551,7 +700,8 @@ impl Dock {
         self.slide = self.slide_from + (self.slide_target - self.slide_from) * ease(t);
 
         let settling = self.drag_step() || mouse_settling;
-        if th >= 1.0 && t >= 1.0 && !attention::bouncing() && !settling {
+        let minis = self.shelf.step();
+        if th >= 1.0 && t >= 1.0 && !attention::bouncing() && !settling && !minis {
             self.animating = false;
         }
         self.apply_shown();
@@ -579,6 +729,8 @@ impl Dock {
         }
         self.shown = want;
         self.glass_rect = None;
+        // Volta com o próximo desenho, já na ordem certa (logo abaixo do dock).
+        self.shelf.hide();
         unsafe {
             if want {
                 if let Some(fx) = &self.glass_fx {
@@ -667,7 +819,7 @@ impl Dock {
     /// Alguma janela encosta no fundo do dock em repouso (sem zoom), estendido até a base da tela?
     fn covered(&mut self) -> bool {
         let w = self.pixmap.width() as f32;
-        let slots = render::layout(self.count(), &self.seps(), w, &self.m, self.mx, 0.0);
+        let slots = render::layout(&self.weights(), &self.seps(), w, &self.m, self.mx, 0.0);
         let Some((l, t, r, _)) = render::box_rect(&slots, &self.m, self.pixmap.height() as f32) else {
             return false;
         };
@@ -714,8 +866,14 @@ impl Dock {
             .flatten()
             .filter(|_| !preview::is_open() && !MENU_OPEN.load(Ordering::Relaxed));
         let shown = item.and_then(|i| {
-            let source = self.apps.get(i).or_else(|| self.stack_items().get(i - self.apps.len()))?.source.clone();
-            Some((apps::display_name(&source), self.menu_anchor(i)?))
+            let name = match self.mini_index(i) {
+                Some(k) => minidock::title(self.shelf.items[k].win),
+                None => {
+                    let app = self.apps.get(i).or_else(|| self.stack_items().get(self.stack_index(i)?))?;
+                    apps::display_name(&app.source)
+                }
+            };
+            Some((name, self.menu_anchor(i)?))
         });
         match shown {
             Some((name, anchor)) => tooltip::show(&name, anchor, self.scale, self.theme.light),
@@ -909,6 +1067,10 @@ fn minimize_target(win: HWND) -> Option<RECT> {
         if !d.apps.iter().any(|a| a.windows.contains(&win)) && d.refresh() {
             d.redraw();
         }
+        // Janelas minimizadas no dock: vai para a miniatura dela.
+        if config::dock_minimized() && d.apps.iter().any(|a| a.windows.contains(&win)) {
+            return d.mini_target(win);
+        }
         let slots = d.slots();
         let (l, _, r, b) = render::box_rect(&slots, &d.m, d.pixmap.height() as f32)?;
         // Janela sem ícone no dock: vai para o meio dele.
@@ -1073,6 +1235,7 @@ fn dispose_dock(mut dock: Dock) {
         let _ = KillTimer(Some(dock.hwnd), TIMER_GLASS);
         let _ = KillTimer(Some(dock.hwnd), TIMER_MONITORS);
         let _ = DestroyWindow(dock.hwnd);
+        dock.shelf.destroy();
         let _ = DestroyWindow(dock.glass);
     }
     drop(dock);
@@ -1248,6 +1411,28 @@ unsafe extern "system" fn on_foreground(
             d.refresh();
         }
         d.redraw();
+    });
+}
+
+/// Janela minimizou ou voltou: entra ou sai do dock (janelas minimizadas antes da Lixeira).
+unsafe extern "system" fn on_minimize_change(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    obj: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if hwnd.is_invalid() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    let start = event == EVENT_SYSTEM_MINIMIZESTART;
+    minidock::on_event(start, hwnd);
+    with_docks(|d| {
+        if d.sync_minis(start.then_some(hwnd)) {
+            d.start_anim();
+        }
     });
 }
 
@@ -1587,6 +1772,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     reload_pins();
                     return LRESULT(0);
                 }
+                // Janela minimizada: volta crescendo da miniatura.
+                if let Some((win, from)) = with_dock(hwnd, |d| d.mini_click(mouse_x(lp))).flatten() {
+                    minidock::restore(win, from);
+                    return LRESULT(0);
+                }
                 // Pilhas da ponta (Downloads, Lixeira).
                 if let Some((source, anchor)) = with_dock(hwnd, |d| d.stack_at(d.hit(mouse_x(lp))?)).flatten() {
                     stacks::click(&source, anchor);
@@ -1835,6 +2025,17 @@ fn main() -> windows::core::Result<()> {
             WINEVENT_OUTOFCONTEXT,
         );
 
+        // Janelas minimizadas no dock: na ordem em que foram minimizadas.
+        let _ = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(on_minimize_change),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+
         // O que encosta no dock (auto-esconder) e a lista de apps só mudam com estes eventos.
         for (from, to) in [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
@@ -1848,7 +2049,7 @@ fn main() -> windows::core::Result<()> {
         // espera o próximo quadro do compositor), na taxa do monitor (60, 120, 144 Hz...).
         let mut msg = MSG::default();
         'pump: loop {
-            if docks_animating() || minimize::busy() {
+            if docks_animating() || minimize::busy() || minidock::busy() {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
                         break 'pump;
@@ -1858,6 +2059,7 @@ fn main() -> windows::core::Result<()> {
                 }
                 step_docks();
                 minimize::frame();
+                minidock::frame();
                 let _ = DwmFlush();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {

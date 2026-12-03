@@ -94,33 +94,39 @@ pub struct Slot {
 }
 
 /// Posição e tamanho de cada ícone dado o mouse em `mx` e a intensidade do hover (0..1).
+/// `weights`: quanto cada item ocupa (0..1), com o espaço depois dele; menos de 1 só enquanto
+/// uma janela minimizada entra ou sai do dock.
 /// `seps`: índices dos itens com separador depois (último fixado; último app antes das pilhas).
-pub fn layout(n: usize, seps: &[usize], width: f32, m: &Metrics, mx: f32, hover: f32) -> Vec<Slot> {
+pub fn layout(weights: &[f32], seps: &[usize], width: f32, m: &Metrics, mx: f32, hover: f32) -> Vec<Slot> {
+    let n = weights.len();
     if n == 0 {
         return Vec::new();
     }
     let extra = |i: usize| m.sep * seps.iter().filter(|&&s| i > s).count() as f32;
-    let base_total = n as f32 * m.base + (n - 1) as f32 * m.gap + extra(n - 1);
+    let advance = |i: usize, size: f32| size + weights[i] * m.gap;
+    let base_total = (0..n).map(|i| advance(i, weights[i] * m.base)).sum::<f32>() - m.gap + extra(n - 1);
     let left = |total: f32| (width - total) / 2.0;
-    let base_left = left(base_total);
+    let mut base_x = left(base_total);
 
     let sizes: Vec<f32> = (0..n)
         .map(|i| {
-            let center = base_left + i as f32 * (m.base + m.gap) + extra(i) + m.base / 2.0;
+            let w = weights[i];
+            let center = base_x + extra(i) + w * m.base / 2.0;
+            base_x += advance(i, w * m.base);
             let d = (mx - center).abs();
             let f = if d < m.range { 0.5 * (1.0 + (PI * d / m.range).cos()) } else { 0.0 };
-            m.base + (m.max - m.base) * f * hover
+            w * (m.base + (m.max - m.base) * f * hover)
         })
         .collect();
 
-    let total = sizes.iter().sum::<f32>() + (n - 1) as f32 * m.gap + extra(n - 1);
+    let total = sizes.iter().enumerate().map(|(i, &s)| advance(i, s)).sum::<f32>() - m.gap + extra(n - 1);
     let mut x = left(total);
     sizes
         .into_iter()
         .enumerate()
         .map(|(i, size)| {
             let slot = Slot { x, size, dx: 0.0 };
-            x += size + m.gap;
+            x += advance(i, size);
             if seps.contains(&i) {
                 x += m.sep;
             }
@@ -141,11 +147,34 @@ pub fn box_rect(slots: &[Slot], m: &Metrics, height: f32) -> Option<(i32, i32, i
     ))
 }
 
+/// Item desenhado no dock: um app (ou pilha), ou uma janela minimizada.
+pub enum Item<'a> {
+    App(&'a App),
+    /// Janela minimizada: a miniatura (DWM) fica numa janela por baixo; aqui só o furo no
+    /// fundo e o ícone do app no canto. `aspect`: largura / altura da janela.
+    Mini { icon: Option<&'a Pixmap>, aspect: f32 },
+}
+
+/// Retângulo da miniatura dentro do quadrado do ícone (esquerda, topo, direita, base), na
+/// proporção da janela.
+pub fn mini_rect(slot: &Slot, icon_bottom: f32, aspect: f32) -> (f32, f32, f32, f32) {
+    let inset = slot.size * 0.06;
+    let side = slot.size - 2.0 * inset;
+    let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
+    let (cx, cy) = (slot.x + slot.dx + slot.size / 2.0, icon_bottom - slot.size / 2.0);
+    (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+}
+
+/// Arredondamento da miniatura.
+pub fn mini_radius(slot: &Slot) -> f32 {
+    slot.size * 0.06
+}
+
 pub fn draw(
     pm: &mut Pixmap,
     slots: &[Slot],
     seps: &[usize],
-    apps: &[&App],
+    items: &[Item],
     m: &Metrics,
     theme: &Theme,
     hover: f32,
@@ -206,7 +235,14 @@ pub fn draw(
     // Bilinear nos quadros intermediários da animação (~2,5x mais barato); o quadro final sai em Bicubic.
     let quality = if fast { FilterQuality::Bilinear } else { FilterQuality::Bicubic };
     let icon_paint = PixmapPaint { quality, ..Default::default() };
-    for (i, (slot, app)) in slots.iter().zip(apps).enumerate() {
+    for (i, (slot, item)) in slots.iter().zip(items).enumerate() {
+        let app = match item {
+            Item::App(app) => *app,
+            Item::Mini { icon, aspect } => {
+                draw_mini(pm, slot, icon_bottom, *icon, *aspect, &icon_paint);
+                continue;
+            }
+        };
         // Ícone arrastado: desenhado fora do lugar (o espaço dele continua no layout).
         let sx = slot.x + slot.dx;
         // App pedindo atenção: pula no espaço livre acima (até meio ícone).
@@ -308,6 +344,32 @@ pub fn glass_sheen(pm: &mut tiny_skia::PixmapMut, l: f32, t: f32, r: f32, b: f32
             pm.stroke_path(&edge, &paint, &Stroke { width: 1.0, ..Default::default() }, id, None);
         }
     }
+}
+
+/// Janela minimizada: abre um furo na tinta do fundo onde a miniatura aparece (com alfa 1, para
+/// o clique continuar no dock) e põe o ícone do app no canto de baixo, à direita.
+fn draw_mini(pm: &mut Pixmap, slot: &Slot, icon_bottom: f32, icon: Option<&Pixmap>, aspect: f32, paint: &PixmapPaint) {
+    if slot.size < 1.0 {
+        return;
+    }
+    let id = Transform::identity();
+    let (l, t, r, b) = mini_rect(slot, icon_bottom, aspect);
+    if let Some(hole) = rounded_rect(l, t, r - l, b - t, mini_radius(slot)) {
+        let mut p = solid([0, 0, 0, 1]);
+        p.blend_mode = tiny_skia::BlendMode::Source;
+        pm.fill_path(&hole, &p, FillRule::Winding, id, None);
+    }
+    // O resto do quadrado também segura o clique (acima do fundo, com o zoom).
+    if let Some(rect) = Rect::from_xywh(slot.x + slot.dx, icon_bottom - slot.size, slot.size, slot.size) {
+        let mut p = solid([0, 0, 0, 1]);
+        p.blend_mode = tiny_skia::BlendMode::DestinationOver;
+        pm.fill_rect(rect, &p, id, None);
+    }
+    let Some(icon) = icon else { return };
+    let side = slot.size * 0.42;
+    let s = side / (icon.width().max(icon.height()) as f32);
+    let (ox, oy) = (slot.x + slot.dx + slot.size - side, icon_bottom - side);
+    pm.draw_pixmap(0, 0, icon.as_ref(), paint, Transform::from_row(s, 0.0, 0.0, s, ox, oy), None);
 }
 
 fn solid([r, g, b, a]: [u8; 4]) -> Paint<'static> {

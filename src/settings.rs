@@ -69,6 +69,7 @@ enum Opt {
     AutoHide,
     Downloads,
     Trash,
+    Minimized,
     TaskbarMode,
     LiquidGlass,
     TopbarEnabled,
@@ -273,6 +274,10 @@ fn toggle(o: Opt) {
             config::set_show_trash(!config::show_trash());
             crate::apply_settings(false);
         }
+        Opt::Minimized => {
+            config::set_dock_minimized(!config::dock_minimized());
+            crate::apply_settings(false);
+        }
         Opt::TaskbarMode => crate::set_taskbar_mode(!config::taskbar_mode()),
         Opt::LiquidGlass => {
             config::set_liquid_glass(!config::liquid_glass());
@@ -453,6 +458,7 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::AutoHide, "Ocultar automaticamente", config::autohide()),
                 Row::Toggle(Opt::Downloads, "Mostrar Downloads", config::show_downloads()),
                 Row::Toggle(Opt::Trash, "Mostrar Lixeira", config::show_trash()),
+                Row::Toggle(Opt::Minimized, "Mostrar janelas minimizadas", config::dock_minimized()),
                 Row::Toggle(Opt::Previews, "Prévia das janelas ao passar o mouse", config::window_previews()),
                 Row::Toggle(
                     Opt::DesktopClick,
