@@ -100,6 +100,8 @@ const MENU_LOCATION: usize = 7;
 const MENU_MORE: usize = 8;
 const MENU_UPDATE: usize = 9;
 const MENU_SEP: usize = 10;
+const MENU_ICON: usize = 11;
+const MENU_ICON_RESET: usize = 12;
 /// Itens das janelas do app: MENU_WINDOW + índice.
 const MENU_WINDOW: usize = 100;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1281,6 +1283,12 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
             }
             let text = HSTRING::from(crate::i18n::tr("Mais opções…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_MORE, &text);
+            let text = HSTRING::from(crate::i18n::tr("Trocar ícone…"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ICON, &text);
+            if apps::has_icon_override(source) {
+                let text = HSTRING::from(crate::i18n::tr("Restaurar ícone original"));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_ICON_RESET, &text);
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let pin = HSTRING::from(crate::i18n::tr(if *pinned { "Desafixar do dock" } else { "Fixar no dock" }));
             let _ = AppendMenuW(menu, MF_STRING, MENU_PIN, &pin);
@@ -1365,6 +1373,14 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
             }
             MENU_MORE => {
                 apps::shell_menu(hwnd, &source, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align);
+                return;
+            }
+            MENU_ICON => {
+                apps::pick_icon(hwnd, &source);
+                return;
+            }
+            MENU_ICON_RESET => {
+                apps::reset_icon(&source);
                 return;
             }
             MENU_PIN => {
