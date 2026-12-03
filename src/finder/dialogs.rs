@@ -1,7 +1,7 @@
 //! Diálogos Abrir/Salvar dos apps no Finder (por fora, sem DLL dentro dos apps).
 //!
-//! Uma thread do dock vigia com WinEvent os diálogos de arquivo do Windows (`#32770` com o
-//! `DUIViewWndClassName` dentro). O diálogo fica transparente e o Finder abre uma janela em modo
+//! Uma thread do dock vigia com WinEvent os diálogos de arquivo (`#32770` com a vista do shell
+//! dentro: o do Windows e os que os apps montam sobre ele). O diálogo fica transparente e o Finder abre uma janela em modo
 //! "escolher" (faixa embaixo com o nome, Cancelar e Abrir/Salvar). O caminho escolhido vai para
 //! a caixa do nome do diálogo original, que conclui sozinho (extensão padrão, confirmação de
 //! substituir, validação: tudo continua sendo do app).
@@ -228,12 +228,13 @@ fn text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-/// Diálogo de arquivo do Windows (o IFileDialog): `#32770` de topo com a vista do shell dentro.
+/// Diálogo de arquivo: `#32770` de topo com a vista do shell dentro. Vale para o do Windows
+/// (IFileDialog, com o `DUIViewWndClassName`), o estilo antigo e os montados pelo próprio app
+/// sobre ele (AutoCAD e outros), que têm o `SHELLDLL_DefView` direto no diálogo.
 unsafe fn is_file_dialog(h: HWND) -> bool {
     unsafe {
-        class(h) == "#32770"
-            && GetAncestor(h, GA_ROOT) == h
-            && FindWindowExW(Some(h), None, w!("DUIViewWndClassName"), None).is_ok_and(|c| !c.is_invalid())
+        let has = |cls: PCWSTR| FindWindowExW(Some(h), None, cls, None).is_ok_and(|c| !c.is_invalid());
+        class(h) == "#32770" && GetAncestor(h, GA_ROOT) == h && (has(w!("DUIViewWndClassName")) || has(w!("SHELLDLL_DefView")))
     }
 }
 
@@ -253,8 +254,8 @@ unsafe fn kind(dialog: HWND) -> Option<bool> {
     }
 }
 
-/// Caixa do nome do arquivo: a do controle 1148 (Abrir: ComboBoxEx32 › ComboBox › Edit) ou
-/// 1001 (Salvar); sem elas, o primeiro Edit.
+/// Caixa do nome do arquivo: a do controle 1148 (Abrir: ComboBoxEx32 › ComboBox › Edit), 1001
+/// (Salvar e diálogos de apps) ou 1152 (estilo antigo); sem elas, o primeiro Edit.
 pub(crate) fn name_edit(dialog: HWND) -> Option<HWND> {
     struct Found {
         by_id: Option<HWND>,
@@ -269,7 +270,7 @@ pub(crate) fn name_edit(dialog: HWND) -> Option<HWND> {
                 let mut p = h;
                 for _ in 0..3 {
                     let id = GetDlgCtrlID(p);
-                    if id == 1148 || id == 1001 {
+                    if id == 1148 || id == 1001 || id == 1152 {
                         f.by_id = Some(h);
                         return BOOL(0);
                     }
