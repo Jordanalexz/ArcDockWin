@@ -18,14 +18,14 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT, SRCCOPY,
+    MonitorFromPoint, PAINTSTRUCT, SRCCOPY, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -154,6 +154,16 @@ struct Win {
     /// Área com o foco do teclado (só aparece depois do Tab).
     focus: Option<usize>,
     tracking: bool,
+    /// Rolagem do conteúdo (px), o máximo dela (0 = cabe tudo) e a altura visível.
+    scroll: f32,
+    max_scroll: f32,
+    view: f32,
+    /// Barra de rolagem: polegar [x, y, w, h], topo do trilho e curso do polegar.
+    bar: Option<([f32; 4], f32, f32)>,
+    /// Ponteiro sobre a barra (ela engrossa).
+    bar_hot: bool,
+    /// Arrastando o polegar: y do mouse e rolagem no começo.
+    bar_drag: Option<(f32, f32)>,
 }
 
 thread_local! {
@@ -326,7 +336,12 @@ fn toggle(o: Opt) {
 fn run(act: Act) {
     match act {
         Act::Page(i) => {
-            with_win(|w| w.page = i);
+            with_win(|w| {
+                if w.page != i {
+                    w.page = i;
+                    w.scroll = 0.0;
+                }
+            });
         }
         Act::Toggle(o) => toggle(o),
         Act::Effect(e) => {
@@ -582,8 +597,10 @@ impl Win {
         // Conteúdo: título da seção e cartões.
         let (cx, cr) = (side + 8.0 * s, bw as f32 - 28.0 * s);
         let cw = cr - cx;
-        text(&tr(PAGES[self.page].0), Font::Header, [cx + 4.0 * s, 10.0 * s, cw, 48.0 * s], lead, pal.ink);
-        let mut y = 72.0 * s;
+        // O título rola junto com os cartões; a barra lateral fica parada.
+        let top = -self.scroll;
+        text(&tr(PAGES[self.page].0), Font::Header, [cx + 4.0 * s, top + 10.0 * s, cw, 48.0 * s], lead, pal.ink);
+        let mut y = top + 72.0 * s;
         for block in blocks(self.page) {
             let rows = match block {
                 Block::Label(t) => {
@@ -729,6 +746,28 @@ impl Win {
             y += card[3] + 16.0 * s;
         }
 
+        // Quanto o conteúdo passa da janela. Se a rolagem ficou além do fim (a página encolheu),
+        // volta para o fim e desenha de novo.
+        let max = (y + self.scroll - bh as f32).max(0.0);
+        self.max_scroll = max;
+        self.view = bh as f32;
+        if self.scroll > max + 0.5 {
+            self.scroll = max;
+            return self.redraw();
+        }
+
+        // Barra de rolagem fina à direita, só quando o conteúdo não cabe; engrossa sob o ponteiro.
+        self.bar = None;
+        if max > 0.0 {
+            let (track_top, track_h) = (6.0 * s, bh as f32 - 12.0 * s);
+            let thumb_h = (track_h * bh as f32 / (bh as f32 + max)).max(32.0 * s).min(track_h);
+            let travel = track_h - thumb_h;
+            let tw = if self.bar_hot || self.bar_drag.is_some() { 6.0 * s } else { 3.0 * s };
+            let thumb = [bw as f32 - 5.0 * s - tw, track_top + travel * self.scroll / max, tw, thumb_h];
+            fill(&mut pm, thumb, tw / 2.0, pal.strong);
+            self.bar = Some((thumb, track_top, travel));
+        }
+
         // Realce do mouse (menos na seção atual e nos controles deslizantes) e anel do foco.
         if let Some(z) = self.hot.and_then(|i| zones.get(i))
             && !matches!(z.act, Act::Slider(..))
@@ -750,9 +789,78 @@ impl Win {
     }
 
     fn hit(&self, lp: LPARAM) -> (f32, Option<usize>) {
-        let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
-        let i = self.zones.iter().position(|z| x >= z.r[0] && x < z.r[0] + z.r[2] && y >= z.r[1] && y < z.r[1] + z.r[3]);
-        (x, i)
+        let (x, y) = xy(lp);
+        (x, self.hit_xy(x, y))
+    }
+
+    fn hit_xy(&self, x: f32, y: f32) -> Option<usize> {
+        self.zones.iter().position(|z| x >= z.r[0] && x < z.r[0] + z.r[2] && y >= z.r[1] && y < z.r[1] + z.r[3])
+    }
+
+    /// Área sob o ponteiro, se ele está na janela.
+    fn hit_cursor(&self) -> Option<usize> {
+        if !self.tracking {
+            return None;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            GetCursorPos(&mut pt).ok()?;
+            ScreenToClient(self.hwnd, &mut pt).as_bool().then_some(())?;
+        }
+        self.hit_xy(pt.x as f32, pt.y as f32)
+    }
+
+    /// Rola o conteúdo até `to` (limitado ao começo e ao fim) e refaz o realce sob o ponteiro.
+    fn scroll_to(&mut self, to: f32) {
+        let to = to.clamp(0.0, self.max_scroll);
+        if (to - self.scroll).abs() < 0.5 {
+            return;
+        }
+        self.scroll = to;
+        self.redraw();
+        let hot = self.hit_cursor();
+        if hot != self.hot {
+            self.hot = hot;
+            self.redraw();
+        }
+    }
+
+    /// Rola até a área `i` ficar visível (foco pelo teclado). A barra lateral não rola.
+    fn reveal(&mut self, i: usize) {
+        let Some(z) = self.zones.get(i) else { return };
+        if matches!(z.act, Act::Page(_)) {
+            return;
+        }
+        let margin = 12.0 * self.scale;
+        let (top, bottom) = (z.r[1], z.r[1] + z.r[3]);
+        if top < margin {
+            self.scroll_to(self.scroll + top - margin);
+        } else if bottom > self.view - margin {
+            self.scroll_to(self.scroll + bottom - self.view + margin);
+        }
+    }
+
+    /// Ponteiro na faixa da barra de rolagem (borda direita).
+    fn on_bar(&self, x: f32) -> bool {
+        self.bar.is_some() && self.buf.as_ref().is_some_and(|b| x >= b.w as f32 - 16.0 * self.scale)
+    }
+
+    /// Clique na barra: no polegar, começa a arrastar; no trilho, o polegar pula para o ponteiro.
+    fn press_bar(&mut self, y: f32) {
+        let Some((thumb, top, travel)) = self.bar else { return };
+        if (y < thumb[1] || y >= thumb[1] + thumb[3]) && travel > 0.0 {
+            self.scroll_to((y - top - thumb[3] / 2.0) / travel * self.max_scroll);
+        }
+        self.bar_drag = Some((y, self.scroll));
+    }
+
+    /// Arrastando o polegar: rola na proporção. Falso se não está arrastando.
+    fn drag_bar(&mut self, y: f32) -> bool {
+        let (Some((y0, from)), Some((_, _, travel))) = (self.bar_drag, self.bar) else { return false };
+        if travel > 0.0 {
+            self.scroll_to(from + (y - y0) / travel * self.max_scroll);
+        }
+        true
     }
 
     /// Valor (0..1) do controle deslizante arrastado com o mouse em `x`.
@@ -776,6 +884,24 @@ impl Win {
                 Some(i) => (i + 1) % n,
             });
             self.redraw();
+            if let Some(i) = self.focus {
+                self.reveal(i);
+            }
+            return None;
+        }
+        // Rolagem pelo teclado: PgUp/PgDn, Home/End e, sem foco, as setas para cima e para baixo.
+        let (page, line) = (self.view - 80.0 * self.scale, 48.0 * self.scale);
+        let to = match vk {
+            v if v == VK_PRIOR.0 => Some(self.scroll - page),
+            v if v == VK_NEXT.0 => Some(self.scroll + page),
+            v if v == VK_HOME.0 => Some(0.0),
+            v if v == VK_END.0 => Some(self.max_scroll),
+            v if v == VK_UP.0 && self.focus.is_none() => Some(self.scroll - line),
+            v if v == VK_DOWN.0 && self.focus.is_none() => Some(self.scroll + line),
+            _ => None,
+        };
+        if let Some(to) = to {
+            self.scroll_to(to);
             return None;
         }
         let i = self.focus.filter(|&i| i < n)?;
@@ -796,6 +922,11 @@ impl Win {
             _ => None,
         }
     }
+}
+
+/// Posição do mouse numa mensagem (coordenadas da área interna).
+fn xy(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32)
 }
 
 /// Esquema da barra do topo em `r`: três zonas com os módulos visíveis, na ordem.
@@ -924,6 +1055,12 @@ pub fn open() {
             drag: None,
             focus: None,
             tracking: false,
+            scroll: 0.0,
+            max_scroll: 0.0,
+            view: 0.0,
+            bar: None,
+            bar_hot: false,
+            bar_drag: None,
         };
         win.redraw();
         WIN.with(|w| *w.borrow_mut() = Some(win));
@@ -948,7 +1085,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_MOUSEWHEEL => {
+                // 120 = um dente da roda; touchpads mandam pedaços menores.
+                let delta = (wp.0 >> 16) as i16 as f32;
+                with_win(|w| w.scroll_to(w.scroll - delta / 120.0 * 96.0 * w.scale));
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
+                if with_win(|w| w.drag_bar(xy(lp).1)).unwrap_or(false) {
+                    return LRESULT(0);
+                }
                 let (x, slide_to) = (lp, with_win(|w| w.drag_value(w.hit(lp).0)).flatten());
                 if let Some((o, v)) = slide_to {
                     slide(o, v, false);
@@ -964,9 +1110,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         };
                         let _ = TrackMouseEvent(&mut tme);
                     }
-                    let hot = w.hit(x).1;
-                    if hot != w.hot || slide_to.is_some() {
+                    let (mx, hot) = w.hit(x);
+                    let bar_hot = w.on_bar(mx);
+                    if hot != w.hot || slide_to.is_some() || bar_hot != w.bar_hot {
                         w.hot = hot;
+                        w.bar_hot = bar_hot;
                         w.redraw();
                     }
                 });
@@ -975,7 +1123,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSELEAVE => {
                 with_win(|w| {
                     w.tracking = false;
-                    if w.hot.take().is_some() {
+                    if w.hot.take().is_some() | std::mem::take(&mut w.bar_hot) {
                         w.redraw();
                     }
                 });
@@ -986,6 +1134,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     w.focus = None;
                     let (x, i) = w.hit(lp);
                     SetCapture(hwnd);
+                    if w.on_bar(x) {
+                        w.press_bar(xy(lp).1);
+                        return None;
+                    }
                     match i.map(|i| (i, w.zones[i].act)) {
                         Some((_, Act::Slider(o, l, r))) => {
                             w.drag = Some((o, l, r));
@@ -1008,6 +1160,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
                 let done = with_win(|w| {
+                    if w.bar_drag.take().is_some() {
+                        return None;
+                    }
                     if let Some((o, _, _)) = w.drag.take() {
                         return Some((Act::Slider(o, 0.0, 0.0), true));
                     }
