@@ -348,6 +348,43 @@ pub fn remove_favorites(paths: &[PathBuf]) {
     save_favorites(&list);
 }
 
+/// Preferências do Finder: `%APPDATA%\ArcDockWin\finder.txt` com linhas `chave=valor`.
+fn prefs_path() -> PathBuf {
+    crate::apps::config_path().with_file_name("finder.txt")
+}
+
+const COLUMNS_KEY: &str = "colunas";
+/// Data, Tamanho e Tipo, sem escala.
+const DEFAULT_COLUMNS: [f32; 3] = [160.0, 84.0, 150.0];
+
+/// Larguras salvas das colunas Data, Tamanho e Tipo (`colunas=160,84,150`).
+pub fn load_columns() -> [f32; 3] {
+    let text = std::fs::read_to_string(prefs_path()).unwrap_or_default();
+    let Some(value) = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == COLUMNS_KEY).map(|(_, v)| v) else {
+        return DEFAULT_COLUMNS;
+    };
+    let nums: Vec<f32> = value.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    match nums[..] {
+        [a, b, c] => [a, b, c].map(|w: f32| w.clamp(50.0, 800.0)),
+        _ => DEFAULT_COLUMNS,
+    }
+}
+
+/// Guarda as larguras (as outras linhas do arquivo ficam como estão).
+pub fn save_columns(w: [f32; 3]) {
+    let path = prefs_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> =
+        text.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != COLUMNS_KEY)).map(String::from).collect();
+    lines.push(format!("{COLUMNS_KEY}={:.0},{:.0},{:.0}", w[0], w[1], w[2]));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+        crate::log::line(&format!("finder: não salvou as colunas: {e}"));
+    }
+}
+
 /// Pastas de nuvem que o Explorador fixa na lateral dele (OneDrive, bibliotecas do SharePoint,
 /// Dropbox...): as entradas de `HKCU\...\Explorer\Desktop\NameSpace` com
 /// `System.IsPinnedToNameSpaceTree` = 1 e uma pasta de destino que existe. Mesmo nome e ícone

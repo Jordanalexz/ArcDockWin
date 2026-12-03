@@ -45,18 +45,20 @@ fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
     }
 }
 
-/// Colunas da lista: (coluna, x, largura, alinhamento).
-fn list_columns(g: &Geo) -> Vec<(Col, f32, f32, DWRITE_TEXT_ALIGNMENT)> {
+/// Colunas da lista: (coluna, x, largura, alinhamento). Data, Tamanho e Tipo têm a largura
+/// escolhida pelo usuário (`Win::col_w`); o Nome fica com o resto.
+pub(crate) fn list_columns(w: &Win, g: &Geo) -> Vec<(Col, f32, f32, DWRITE_TEXT_ALIGNMENT)> {
     let s = g.s;
     let right = g.cx + g.cw - 16.0 * s;
     let mut x = right;
     let mut cols = Vec::new();
+    let [modified, size, kind] = w.col_w;
     // Da direita para a esquerda; o Tipo sai primeiro quando falta espaço.
-    let wanted: [(Col, f32, DWRITE_TEXT_ALIGNMENT); 3] = [(Col::Kind, 150.0, LEAD), (Col::Size, 84.0, TRAIL), (Col::Modified, 160.0, LEAD)];
+    let wanted: [(Col, f32, DWRITE_TEXT_ALIGNMENT); 3] = [(Col::Kind, kind, LEAD), (Col::Size, size, TRAIL), (Col::Modified, modified, LEAD)];
     let min_name = 200.0 * s;
     for (col, w, align) in wanted {
         let w = w * s;
-        if col == Col::Kind && x - w - 12.0 * s - g.cx < min_name + (84.0 + 160.0 + 24.0) * s {
+        if col == Col::Kind && x - w - 12.0 * s - g.cx < min_name + (size + modified + 24.0) * s {
             continue;
         }
         x -= w;
@@ -70,8 +72,8 @@ fn list_columns(g: &Geo) -> Vec<(Col, f32, f32, DWRITE_TEXT_ALIGNMENT)> {
 }
 
 /// Largura da coluna Nome (para a caixa de renomear).
-pub(crate) fn name_width(_w: &Win, g: &Geo) -> f32 {
-    list_columns(g).first().map(|c| c.2).unwrap_or(200.0 * g.s)
+pub(crate) fn name_width(w: &Win, g: &Geo) -> f32 {
+    list_columns(w, g).first().map(|c| c.2).unwrap_or(200.0 * g.s)
 }
 
 fn wide(t: &str) -> Vec<u16> {
@@ -110,7 +112,7 @@ pub(crate) fn draw(w: &mut Win) {
     let folder = w.folder.clone();
     match w.mode {
         Mode::List => {
-            let cols = list_columns(&g);
+            let cols = list_columns(w, &g);
             let row = ROW * s;
             let first = (w.scroll / row).floor().max(0.0) as usize;
             let last = (((w.scroll + g.bottom - g.first) / row).ceil() as usize + 1).min(n);
@@ -230,7 +232,8 @@ pub(crate) fn draw(w: &mut Win) {
     if w.mode == Mode::List {
         fill(&mut pm, [g.cx, g.top, g.cw, g.first - g.top], 0.0, c.pane);
         line(&mut pm, g.cx, g.first - 1.0, g.cw, pal.line);
-        for (col, x, cw, align) in list_columns(&g) {
+        let cols = list_columns(w, &g);
+        for &(col, x, cw, align) in &cols {
             let label = tr(match col {
                 Col::Name => "Nome",
                 Col::Modified => "Data de Modificação",
@@ -245,6 +248,15 @@ pub(crate) fn draw(w: &mut Win) {
             let active = w.sort.0 == col;
             let label = if active { format!("{label} {}", if w.sort.1 { "\u{2191}" } else { "\u{2193}" }) } else { label };
             texts.push(op(&label, if active { Font::Bold } else { Font::Body }, [x, g.top, cw, g.first - g.top], align, pal.dim, None));
+        }
+        // Divisórias entre as colunas: arrastar muda a largura (por cima dos cabeçalhos).
+        let hh = g.first - g.top;
+        for &(col, x, _, _) in cols.iter().skip(1) {
+            let edge = x - 6.0 * s;
+            let on = w.hot == Some(Hit::ColEdge(col)) || w.col_drag.as_ref().is_some_and(|d| d.0 == col);
+            let ink = if on { pal.accent } else { pal.line };
+            fill(&mut pm, [edge.round(), g.top + hh * 0.25, 1.0 * s.max(1.0), hh * 0.5], 0.0, ink);
+            zones.push(([edge - 4.0 * s, g.top, 8.0 * s, hh], Hit::ColEdge(col)));
         }
     }
 
