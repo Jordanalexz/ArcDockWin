@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
     CMINVOKECOMMANDINFOEX, GCS_VERBW, IContextMenu, IContextMenu3, IShellFolder, IShellItemImageFactory,
-    SEE_MASK_INVOKEIDLIST, SHBindToObject, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
+    SEE_MASK_INVOKEIDLIST, SHBindToObject, SHGetDesktopFolder, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
     SHCNE_ALLEVENTS, SHCNRF_InterruptLevel, SHCNRF_ShellLevel, SHCreateItemFromParsingName, SHDoDragDrop,
     SHELLEXECUTEINFOW, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHParseDisplayName, SIIGBF, SIIGBF_ICONONLY,
     SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteExW,
@@ -76,14 +76,35 @@ fn children(f: &Folder, hwnd: HWND, names: &[String]) -> Option<Children> {
     Some(out)
 }
 
+/// Pasta e PIDLs dos itens. `names` são nomes dentro de `path` ou, nos resultados da busca,
+/// caminhos completos: todos na mesma pasta, vale a pasta deles; em pastas diferentes, a Área
+/// de Trabalho do Shell com os PIDLs absolutos (o Shell aceita assim no menu e no arrastar).
+fn resolve(hwnd: HWND, path: &Path, names: &[String]) -> Option<(Folder, Children)> {
+    let full: Vec<PathBuf> = names.iter().map(|n| path.join(n)).collect();
+    let parent = full.first()?.parent()?.to_path_buf();
+    if full.iter().all(|p| p.parent() == Some(parent.as_path())) {
+        let leaves = full.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect::<Option<Vec<_>>>()?;
+        let f = folder(&parent)?;
+        let kids = children(&f, hwnd, &leaves)?;
+        return Some((f, kids));
+    }
+    let desktop = unsafe { SHGetDesktopFolder() }.ok()?;
+    let mut kids = Children(Vec::new());
+    for p in &full {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None) }.ok()?;
+        kids.0.push(pidl);
+    }
+    Some((Folder { obj: desktop, pidl: std::ptr::null_mut() }, kids))
+}
+
 /// Menu de contexto dos itens (ou do fundo da pasta, com `names` vazio).
 fn context_menu(hwnd: HWND, path: &Path, names: &[String]) -> Option<IContextMenu> {
-    let f = folder(path)?;
     unsafe {
         if names.is_empty() {
-            return f.obj.CreateViewObject::<IContextMenu>(hwnd).ok();
+            return folder(path)?.obj.CreateViewObject::<IContextMenu>(hwnd).ok();
         }
-        let kids = children(&f, hwnd, names)?;
+        let (f, kids) = resolve(hwnd, path, names)?;
         let list: Vec<*const ITEMIDLIST> = kids.0.iter().map(|&p| p as *const _).collect();
         f.obj.GetUIObjectOf::<IContextMenu>(hwnd, &list, None).ok()
     }
@@ -280,8 +301,7 @@ pub fn run_verb(hwnd: HWND, path: &Path, names: &[String], verb: &str, shift: bo
 
 /// Renomeia pelo Shell (mostra o erro do Windows se o nome não vale). Devolve o nome novo no disco.
 pub fn rename(hwnd: HWND, path: &Path, old: &str, new: &str) -> Option<String> {
-    let f = folder(path)?;
-    let kids = children(&f, hwnd, &[old.to_string()])?;
+    let (f, kids) = resolve(hwnd, path, &[old.to_string()])?;
     let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe {
         f.obj
@@ -310,8 +330,7 @@ pub fn new_folder(path: &Path) -> Option<String> {
 
 /// Arrasta os itens para outro programa (o Windows cuida de copiar ou mover).
 pub fn drag_out(hwnd: HWND, path: &Path, names: &[String]) {
-    let Some(f) = folder(path) else { return };
-    let Some(kids) = children(&f, hwnd, names) else { return };
+    let Some((f, kids)) = resolve(hwnd, path, names) else { return };
     let list: Vec<*const ITEMIDLIST> = kids.0.iter().map(|&p| p as *const _).collect();
     unsafe {
         let Ok(data) = f.obj.GetUIObjectOf::<IDataObject>(hwnd, &list, None) else { return };

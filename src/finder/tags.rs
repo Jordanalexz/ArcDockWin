@@ -59,8 +59,9 @@ const STREAM: &str = ":ArcDockWin.Tags";
 const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 /// Item de nuvem que não está no disco: abrir qualquer coisa nele pode acordar o provedor.
 const REMOTE: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_OFFLINE.0;
-/// Timer do aviso no rodapé (o WM_TIMER do Finder redesenha para qualquer id que não é o dele).
-const TIMER_NOTICE: usize = 3;
+/// Timer do aviso no rodapé (o WM_TIMER do Finder redesenha para qualquer id que não é o dele;
+/// 1 a 4 são os dele: ícones, mudanças, busca e dica).
+const TIMER_NOTICE: usize = 5;
 const NOTICE_MS: u128 = 4000;
 
 /// Etiquetas de um item no cache e quando o próprio Finder as gravou (uma leitura começada
@@ -76,6 +77,10 @@ struct Scan {
     folder: PathBuf,
     found: HashMap<String, u8>,
     started: Instant,
+    /// Leitura de resultados da busca ([`scan_found`]): os caminhos lidos, de pastas variadas.
+    /// Entram no cache sem apagar o que já se sabe do resto dessas pastas; `found` vai pelo
+    /// caminho completo.
+    paths: Option<Vec<PathBuf>>,
 }
 
 thread_local! {
@@ -242,7 +247,14 @@ fn remember(path: &Path, mask: u8) {
 }
 
 /// Etiquetas do item `file` da pasta `folder`, do cache (0 até a leitura da pasta chegar).
+/// Nos resultados da busca, `file` é o caminho completo: vale a pasta dele.
 pub(super) fn of(folder: &Path, file: &str) -> u8 {
+    let p = Path::new(file);
+    if p.is_absolute()
+        && let (Some(dir), Some(name)) = (p.parent(), p.file_name())
+    {
+        return CACHE.with_borrow(|c| c.get(&folder_key(dir)).and_then(|m| m.get(&*name.to_string_lossy())).map_or(0, |k| k.mask));
+    }
     CACHE.with_borrow(|c| c.get(&folder_key(folder)).and_then(|m| m.get(file)).map_or(0, |k| k.mask))
 }
 
@@ -291,9 +303,64 @@ pub(super) fn scan(hwnd: HWND, msg: u32, folder: &Path, items: &[Entry]) {
                 }
             }
         }
-        let payload = Box::into_raw(Box::new(Scan { folder, found, started }));
+        let payload = Box::into_raw(Box::new(Scan { folder, found, started, paths: None }));
         if unsafe { PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(payload as isize)) }.is_err() {
             drop(unsafe { Box::from_raw(payload) });
+        }
+    });
+}
+
+/// Lê as etiquetas dos resultados da busca (`file` é o caminho completo, de pastas variadas)
+/// numa thread; o resultado chega como `msg`, como em [`scan`]. Não cancela nem é cancelada
+/// por outras leituras: cada lote da busca é curto (itens de nuvem não baixados ficam de fora).
+pub(super) fn scan_found(hwnd: HWND, msg: u32, items: &[Entry]) {
+    let paths: Vec<PathBuf> = items.iter().filter(|e| !e.remote).map(|e| PathBuf::from(&e.file)).filter(|p| p.is_absolute()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let h = hwnd.0 as isize;
+    let started = Instant::now();
+    let _ = std::thread::Builder::new().name("finder-tags".into()).spawn(move || {
+        // Volume aceita fluxos? Uma consulta por raiz (C:\, \\servidor\pasta\).
+        let mut volumes: HashMap<PathBuf, bool> = HashMap::new();
+        let mut found = HashMap::new();
+        for p in &paths {
+            let root = p.ancestors().last().unwrap_or(p).to_path_buf();
+            if !*volumes.entry(root).or_insert_with_key(|r| streams_ok(r)) {
+                continue;
+            }
+            let m = read_raw(p);
+            if m != 0 {
+                found.insert(p.to_string_lossy().into_owned(), m);
+            }
+        }
+        let payload = Box::into_raw(Box::new(Scan { folder: PathBuf::new(), found, started, paths: Some(paths) }));
+        if unsafe { PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(payload as isize)) }.is_err() {
+            drop(unsafe { Box::from_raw(payload) });
+        }
+    });
+}
+
+/// Junta ao cache a leitura dos resultados da busca, item por item (uma gravação do próprio
+/// Finder depois do começo da leitura vale mais que ela).
+fn merge(paths: Vec<PathBuf>, found: HashMap<String, u8>, started: Instant) {
+    CACHE.with_borrow_mut(|c| {
+        if c.len() > 32 {
+            c.clear();
+        }
+        for p in paths {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+            let mask = found.get(&*p.to_string_lossy()).copied().unwrap_or(0);
+            let map = c.entry(folder_key(dir)).or_default();
+            let name = name.to_string_lossy().into_owned();
+            if map.get(&name).is_some_and(|k| k.written.is_some_and(|w| w >= started)) {
+                continue;
+            }
+            if mask != 0 {
+                map.insert(name, Known { mask, written: None });
+            } else {
+                map.remove(&name);
+            }
         }
     });
 }
@@ -309,7 +376,11 @@ pub(super) fn forget(hwnd: HWND) {
 /// `lp` tem de ser o ponteiro postado por [`scan`], entregue uma vez só.
 pub(super) unsafe fn scanned(lp: LPARAM) {
     let scan = unsafe { Box::from_raw(lp.0 as *mut Scan) };
-    let Scan { folder, found, started } = *scan;
+    let Scan { folder, found, started, paths } = *scan;
+    if let Some(paths) = paths {
+        merge(paths, found, started);
+        return;
+    }
     CACHE.with_borrow_mut(|c| {
         // Teto: só as pastas por onde se passou há pouco interessam.
         if c.len() > 32 {

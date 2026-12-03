@@ -54,22 +54,29 @@ fn colors(light: bool, active: bool, pal: &Palette) -> Colors {
     }
 }
 
-/// Colunas da lista: (coluna, x, largura, alinhamento). Data, Tamanho e Tipo têm a largura
-/// escolhida pelo usuário (`Win::col_w`); o Nome fica com o resto.
+/// Colunas da lista: (coluna, x, largura, alinhamento). Data, Tamanho, Tipo e Pasta têm a
+/// largura escolhida pelo usuário (`Win::col_w`); o Nome fica com o resto. A Pasta de cada item
+/// só entra nos resultados da busca no índice.
 pub(crate) fn list_columns(w: &Win, g: &Geo) -> Vec<(Col, f32, f32, DWRITE_TEXT_ALIGNMENT)> {
     let s = g.s;
     let right = g.cx + g.cw - 16.0 * s;
     let mut x = right;
     let mut cols = Vec::new();
-    let [modified, size, kind] = w.col_w;
-    // Da direita para a esquerda; o Tipo sai primeiro quando falta espaço.
-    let wanted: [(Col, f32, DWRITE_TEXT_ALIGNMENT); 3] = [(Col::Kind, kind, LEAD), (Col::Size, size, TRAIL), (Col::Modified, modified, LEAD)];
+    let [modified, size, kind, place] = w.col_w;
+    // Da direita para a esquerda; quando falta espaço, sai o Tipo e depois a Pasta.
+    let mut wanted: Vec<(Col, f32, DWRITE_TEXT_ALIGNMENT)> = vec![(Col::Kind, kind, LEAD), (Col::Size, size, TRAIL), (Col::Modified, modified, LEAD)];
+    if w.found.is_some() {
+        wanted.push((Col::Folder, place, LEAD));
+    }
     let min_name = 200.0 * s;
+    for drop in [Col::Kind, Col::Folder] {
+        let used: f32 = wanted.iter().map(|c| (c.1 + 12.0) * s).sum();
+        if right - g.cx - 12.0 * s - used < min_name {
+            wanted.retain(|c| c.0 != drop);
+        }
+    }
     for (col, w, align) in wanted {
         let w = w * s;
-        if col == Col::Kind && x - w - 12.0 * s - g.cx < min_name + (size + modified + 24.0) * s {
-            continue;
-        }
         x -= w;
         cols.push((col, x, w, align));
         x -= 12.0 * s;
@@ -167,6 +174,7 @@ pub(crate) fn draw(w: &mut Win) {
                             }
                         }
                         Col::Kind => e.kind.clone(),
+                        Col::Folder => e.folder().map(folder_name).unwrap_or_default(),
                     };
                     body.push(op(&text, Font::Body, [x, r[1], cw, r[3]], align, dim, None));
                 }
@@ -241,9 +249,11 @@ pub(crate) fn draw(w: &mut Win) {
         stroke(&mut pm, r, 2.0 * s, [ar, ag, ab, 170], 1.0);
     }
 
-    // Aviso no meio: carregando, erro, pasta vazia.
-    let notice = if let Some(err) = &w.error {
+    // Aviso no meio: carregando, erro, pasta vazia (o erro da pasta não vale nos resultados).
+    let notice = if let Some(err) = w.error.as_ref().filter(|_| w.found.is_none()) {
         Some(err.clone())
+    } else if n == 0 && w.job.is_some() {
+        Some(tr("Buscando…"))
     } else if n == 0 && w.loading {
         Some(tr("Carregando…"))
     } else if n == 0 && (!w.search.is_empty() || w.tag_filter.is_some()) {
@@ -274,6 +284,7 @@ pub(crate) fn draw(w: &mut Win) {
                 Col::Modified => "Data de Modificação",
                 Col::Size => "Tamanho",
                 Col::Kind => "Tipo",
+                Col::Folder => "Pasta",
             });
             let r = [x - 6.0 * s, g.top, cw + 12.0 * s, g.first - g.top];
             if w.hot == Some(Hit::Header(col)) {
@@ -360,18 +371,29 @@ pub(crate) fn draw(w: &mut Win) {
     if w.tabs.len() > 1 {
         tab_bar(w, &g, &c, &pal, &mut pm, &mut texts, &mut zones);
     }
+    if g.top > g.scope {
+        scope_bar(w, &g, &c, &pal, &mut pm, &mut texts, &mut zones);
+    }
 
     // Rodapé: caminho da pasta à esquerda (clique para digitar outro), itens e espaço livre à direita.
     fill(&mut pm, [g.cx, g.bottom, g.cw, g.foot - g.bottom], 0.0, c.pane);
     line(&mut pm, g.cx, g.bottom, g.cw, pal.line);
-    let count = if n == 1 { format!("1 {}", tr("item")) } else { format!("{n} {}", tr("itens")) };
+    let count = match &w.found {
+        // Resultados da busca no índice ("2000+" quando parou no limite).
+        Some(f) => {
+            let more = if f.full { "+" } else { "" };
+            format!("{n}{more} {}", tr(if n == 1 && !f.full { "resultado" } else { "resultados" }))
+        }
+        None if n == 1 => format!("1 {}", tr("item")),
+        None => format!("{n} {}", tr("itens")),
+    };
     let picked = w.sel.len();
     let mut status = if picked > 0 { format!("{picked} {} {count}", tr("de")) } else { count };
     if picked > 0 {
         status.push(' ');
         status.push_str(&tr(if picked == 1 { "selecionado" } else { "selecionados" }));
     }
-    if let Some(free) = w.free {
+    if let Some(free) = w.free.filter(|_| w.found.is_none()) {
         status.push_str(&format!(", {} {}", items::format_size(free), tr("disponíveis")));
     }
     // Erro ao etiquetar: aparece no lugar da contagem por alguns segundos.
@@ -414,7 +436,8 @@ pub(crate) fn draw(w: &mut Win) {
             (field, copy)
         }
         None => {
-            let path = w.folder.to_string_lossy();
+            let footer = w.footer_path();
+            let path = footer.to_string_lossy();
             let shown = fit_path(w, &path, (room - ph - 16.0 * s).max(0.0));
             let width = w.text.measure(&wide(&shown), Font::Small, 10_000.0, false).0;
             let field = [fx, fy, (width + 12.0 * s).min(room - ph - 2.0 * s).max(0.0), ph];
@@ -739,6 +762,9 @@ fn info_panel(w: &mut Win, e: &Entry, folder: &Path, ir: [f32; 4], pm: &mut Pixm
     if e.cloud {
         rows.push((tr("Na nuvem"), tr("Ainda não baixado")));
     }
+    if let Some(parent) = e.folder() {
+        rows.push((tr("Pasta"), parent.to_string_lossy().into_owned()));
+    }
     for (label, value) in rows {
         if y + 38.0 * s > bottom {
             break;
@@ -764,11 +790,53 @@ fn fit(pm: &mut PixmapMut, img: &Pixmap, [x, y, w, h]: [f32; 4], upscale: bool) 
     pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..Default::default() }, Transform::from_row(k, 0.0, 0.0, k, dx, dy), None);
 }
 
+/// Nome da pasta de um resultado da busca (a raiz da unidade fica com o caminho, "D:\\").
+fn folder_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+/// Barra de escopo da busca, abaixo das abas enquanto há texto na busca: "Buscar: Este PC |
+/// “pasta”", em segmentos (o escolhido realçado) e, à direita, "Buscando…" com a busca no índice
+/// em andamento.
+fn scope_bar(w: &Win, g: &Geo, c: &Colors, pal: &Palette, pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>) {
+    let s = g.s;
+    let h = g.top - g.scope;
+    fill(pm, [g.cx, g.scope, g.cw, h], 0.0, c.pane);
+    line(pm, g.cx, g.top - 1.0, g.cw, pal.line);
+    let mut x = g.cx + 14.0 * s;
+    let label = tr("Buscar:");
+    let lw = w.text.measure(&wide(&label), Font::Small, 10_000.0, false).0;
+    texts.push(op(&label, Font::Small, [x, g.scope, lw + 2.0 * s, h], LEAD, pal.dim, None));
+    x += lw + 10.0 * s;
+    let busy = w.job.is_some();
+    let status_w = if busy { 110.0 * s } else { 0.0 };
+    let right = g.w - 14.0 * s - status_w;
+    let ph = h - 8.0 * s;
+    let here = format!("\u{201C}{}\u{201D}", w.title);
+    for (hit, text, on) in [(Hit::ScopePc, tr("Este PC"), w.scope_pc), (Hit::ScopeHere, here, !w.scope_pc)] {
+        let font = if on { Font::Bold } else { Font::Body };
+        let tw = w.text.measure(&wide(&text), font, 10_000.0, false).0;
+        let pw = (tw + 20.0 * s).min((right - x).max(0.0)).min(320.0 * s);
+        let r = [x, g.scope + 4.0 * s, pw, ph];
+        if on {
+            fill(pm, r, 6.0 * s, c.segment);
+        } else if w.hot == Some(hit) || w.pressed == Some(hit) {
+            fill(pm, r, 6.0 * s, pal.hover);
+        }
+        zones.push((r, hit));
+        texts.push(op(&text, font, [r[0] + 10.0 * s, g.scope, (pw - 20.0 * s).max(0.0), h], LEAD, pal.ink, None));
+        x += pw + 4.0 * s;
+    }
+    if busy {
+        texts.push(op(&tr("Buscando…"), Font::Small, [right, g.scope, status_w, h], TRAIL, pal.dim, None));
+    }
+}
+
 /// Barra de abas (só com duas ou mais, como no Finder): as abas dividem a largura por igual, a
 /// ativa tem o fundo da janela e o × aparece com o mouse em cima; o + no fim abre outra.
 fn tab_bar(w: &Win, g: &Geo, c: &Colors, pal: &Palette, pm: &mut PixmapMut, texts: &mut Vec<TextOp>, zones: &mut Vec<([f32; 4], Hit)>) {
     let s = g.s;
-    let h = g.top - g.bar;
+    let h = g.scope - g.bar;
     fill(pm, [g.cx, g.bar, g.cw, h], 0.0, c.tabs);
     let (mut rects, plus) = w.tab_rects(g);
     // Arrastando, a aba ativa segue o mouse (dentro da barra) por cima das outras.
@@ -783,7 +851,7 @@ fn tab_bar(w: &Win, g: &Geo, c: &Colors, pal: &Palette, pm: &mut PixmapMut, text
     for i in 1..=rects.len() {
         fill(pm, [g.cx + i as f32 * tw - 0.5 * s, g.bar + 6.0 * s, 1.0 * s.max(1.0), h - 12.0 * s], 0.0, pal.line);
     }
-    line(pm, g.cx, g.top - 1.0, g.cw, pal.line);
+    line(pm, g.cx, g.scope - 1.0, g.cw, pal.line);
     let order = (0..rects.len()).filter(|&i| i != w.cur).chain([w.cur]);
     for i in order {
         let r = rects[i];

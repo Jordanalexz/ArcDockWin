@@ -13,6 +13,7 @@ pub mod dialogs;
 mod info;
 mod items;
 mod preview;
+mod search;
 mod shell;
 mod tags;
 mod view;
@@ -81,10 +82,15 @@ const WM_PICK_CANCEL: u32 = WM_APP + 6;
 const WM_TAGS: u32 = WM_APP + 7;
 /// Dimensões de uma imagem lidas em segundo plano (Galeria; o ponteiro vai no LPARAM).
 const WM_DIMS: u32 = WM_APP + 8;
+/// Lote de resultados da busca no índice (search.rs; o ponteiro vai no LPARAM).
+const WM_FOUND: u32 = WM_APP + 9;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ICONS: usize = 1;
 const TIMER_CHANGED: usize = 2;
+/// Busca no índice: sai depois de um tempo sem digitar.
+const TIMER_SEARCH: usize = 3;
+const SEARCH_DELAY_MS: u32 = 250;
 const EDIT_ID: usize = 100;
 const PICK_EDIT_ID: usize = 101;
 
@@ -96,6 +102,8 @@ pub(crate) const STATUS: f32 = 26.0;
 pub(crate) const PICK: f32 = 52.0;
 /// Barra de abas, logo abaixo da barra de ferramentas (só com duas ou mais abas).
 pub(crate) const TABS: f32 = 28.0;
+/// Barra de escopo da busca ("Buscar: Este PC | “pasta”"), abaixo das abas, com texto na busca.
+pub(crate) const SCOPE: f32 = 30.0;
 pub(crate) const HEADER: f32 = 26.0;
 pub(crate) const ROW: f32 = 24.0;
 pub(crate) const CELL_W: f32 = 104.0;
@@ -137,6 +145,9 @@ pub(crate) enum Hit {
     GalleryInfo,
     Search,
     SearchClear,
+    /// Escopo da busca: o PC todo ou a pasta aberta (com as subpastas).
+    ScopePc,
+    ScopeHere,
     Place(usize),
     /// Botão de ejetar da unidade `places[i]`.
     Eject(usize),
@@ -213,6 +224,22 @@ pub(crate) struct Tab {
     /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido). Fica na
     /// aba: um pedido de "revelar" que abre aba nova seleciona o arquivo nela.
     then_select: Option<(String, bool)>,
+    /// Busca no índice: escopo (true: Este PC; false: a pasta aberta e as subpastas), se falta
+    /// começar (esperando parar de digitar), a busca em andamento e os resultados à vista.
+    scope_pc: bool,
+    search_due: bool,
+    job: Option<search::Job>,
+    found: Option<Found>,
+}
+
+/// Resultados da busca no índice à vista: os `items` da aba passam a ser eles, e os itens da
+/// pasta ficam guardados aqui até a busca acabar (a pasta continua sendo vigiada e relida).
+pub(crate) struct Found {
+    folder: Vec<Entry>,
+    /// Parou no limite de resultados.
+    pub(crate) full: bool,
+    /// Uma busca nova começou: o próximo lote substitui os resultados em vez de somar.
+    replace: bool,
 }
 
 impl Tab {
@@ -235,6 +262,10 @@ impl Tab {
             error: None,
             free: None,
             then_select: None,
+            scope_pc: false,
+            search_due: false,
+            job: None,
+            found: None,
         }
     }
 }
@@ -293,10 +324,11 @@ pub(crate) struct Win {
     /// O Espaço abriu ou fechou a pré-visualização: o caractere dele não vai para a busca
     /// por digitação.
     space_eaten: bool,
-    /// Largura (sem escala) das colunas Data, Tamanho e Tipo da lista.
-    col_w: [f32; 3],
+    /// Largura (sem escala) das colunas Data, Tamanho, Tipo e Pasta (esta, só nos resultados da
+    /// busca) da lista.
+    col_w: [f32; 4],
     /// Arrastando a divisória à esquerda da coluna: x inicial, larguras e largura do Nome no início.
-    col_drag: Option<(Col, f32, [f32; 3], f32)>,
+    col_drag: Option<(Col, f32, [f32; 4], f32)>,
     /// Modo escolher (diálogo Abrir/Salvar de outro app).
     pub(crate) pick: Option<Pick>,
     /// Painel de informações à direita na Galeria (ligado por padrão).
@@ -719,6 +751,8 @@ pub(crate) struct Geo {
     pub h: f32,
     /// Fim da barra de ferramentas (abaixo dela vem a barra de abas, se houver).
     pub bar: f32,
+    /// Fim da barra de abas: começo da barra de escopo da busca (sem ela, igual a `top`).
+    pub scope: f32,
     /// Área de conteúdo: x, largura, topo (abaixo da barra) e base (acima do rodapé).
     pub cx: f32,
     pub cw: f32,
@@ -786,11 +820,12 @@ impl Win {
         let (w, h) = (rc.right as f32, rc.bottom as f32);
         let cx = (SIDE * s).round();
         let bar = (BAR * s).round();
-        let top = bar + if self.tabs.len() > 1 { (TABS * s).round() } else { 0.0 };
+        let scope = bar + if self.tabs.len() > 1 { (TABS * s).round() } else { 0.0 };
+        let top = scope + if self.search.is_empty() { 0.0 } else { (SCOPE * s).round() };
         let foot = h - if self.pick.is_some() { (PICK * s).round() } else { 0.0 };
         let bottom = foot - (STATUS * s).round();
         let first = if self.mode == Mode::List { top + (HEADER * s).round() } else { top };
-        Geo { s, w, h, bar, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
+        Geo { s, w, h, bar, scope, cx, cw: (w - cx).max(1.0), top, bottom, first, foot }
     }
 
     pub(crate) fn gallery(&self, g: &Geo) -> Gal {
@@ -918,6 +953,7 @@ impl Win {
             return;
         }
         self.cancel_rename();
+        self.stop_search();
         if history && !self.folder.as_os_str().is_empty() {
             let old = std::mem::take(&mut self.folder);
             self.back.push(old);
@@ -949,6 +985,12 @@ impl Win {
         self.watch = shell::watch(self.hwnd, &self.folder, WM_CHANGED);
         shell::cancel_icons(self.hwnd);
         self.reload();
+        // Busca que esperava parar de digitar, ou aba vinda de outra janela (os lotes iam para
+        // lá): começa agora.
+        let moved = self.job.as_ref().is_some_and(|j| j.hwnd != self.hwnd.0 as isize);
+        if self.search_due || moved {
+            self.start_search();
+        }
     }
 
     fn go_back(&mut self) {
@@ -1000,6 +1042,13 @@ impl Win {
         }
         self.loading = false;
         self.free = free;
+        // Com resultados da busca à vista, a pasta relida fica guardada para a volta.
+        if self.found.is_some() {
+            if let (Ok(list), Some(f)) = (result, &mut self.found) {
+                f.folder = list;
+            }
+            return;
+        }
         match result {
             Ok(list) => {
                 self.items = list;
@@ -1035,7 +1084,11 @@ impl Win {
     fn rearrange(&mut self) {
         let hidden = self.show_hidden;
         let t = &mut **self;
-        t.view = items::arrange(&t.items, &t.search, hidden, t.sort.0, t.sort.1);
+        // Os resultados do índice já batem com o texto (no nome ou no conteúdo): sem filtro.
+        let filter = if t.found.is_some() { "" } else { t.search.as_str() };
+        t.view = items::arrange(&t.items, filter, hidden, t.sort.0, t.sort.1);
+        // Filtro por etiqueta, junto com a busca (nos resultados, `file` é o caminho completo e
+        // `tags::of` usa a pasta do item).
         if let Some(tag) = t.tag_filter {
             t.view.retain(|&i| tags::of(&t.folder, &t.items[i].file) & (1 << tag) != 0);
         }
@@ -1203,7 +1256,7 @@ impl Win {
 
     /// Retângulos das abas na barra e do botão + no fim. As abas dividem a largura por igual.
     pub(crate) fn tab_rects(&self, g: &Geo) -> (Vec<[f32; 4]>, [f32; 4]) {
-        let h = g.top - g.bar;
+        let h = g.scope - g.bar;
         let plus = [g.w - h - 8.0 * g.s, g.bar, h + 8.0 * g.s, h];
         let n = self.tabs.len().max(1);
         let tw = ((plus[0] - g.cx) / n as f32).max(1.0);
@@ -1220,7 +1273,7 @@ impl Win {
         }
         let grab = d.grab;
         let g = self.geo();
-        let out = y < g.bar - 24.0 * s || y > g.top + 24.0 * s;
+        let out = y < g.bar - 24.0 * s || y > g.scope + 24.0 * s;
         if !out {
             let (rects, _) = self.tab_rects(&g);
             let tw = rects[0][2];
@@ -1349,6 +1402,142 @@ impl Win {
         }
     }
 
+    // ---- Busca no índice do Windows ------------------------------------------------------
+
+    /// O texto da busca mudou: o filtro por nome vale na hora, e a busca no índice sai depois
+    /// de um tempo sem digitar. Sem texto, volta à pasta.
+    fn search_changed(&mut self) {
+        self.job = None;
+        if self.search.trim().is_empty() {
+            self.stop_search();
+        } else {
+            self.search_due = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None);
+            }
+        }
+        self.scroll = 0.0;
+        self.rearrange();
+    }
+
+    /// Começa a busca no índice com o texto e o escopo da aba (a anterior é cancelada).
+    fn start_search(&mut self) {
+        self.search_due = false;
+        self.job = None;
+        let query = self.search.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let scope = (!self.scope_pc).then(|| self.folder.clone());
+        if let Some(f) = &mut self.found {
+            f.replace = true;
+        }
+        let hwnd = self.hwnd;
+        self.job = Some(search::start(hwnd, WM_FOUND, &query, scope.as_deref()));
+        self.redraw();
+    }
+
+    /// Larga a busca no índice e volta aos itens da pasta (o texto fica; quem chama refaz a
+    /// vista).
+    fn stop_search(&mut self) {
+        let hwnd = self.hwnd;
+        let t = &mut **self;
+        t.job = None;
+        t.search_due = false;
+        if let Some(f) = t.found.take() {
+            t.items = f.folder;
+            t.scroll = 0.0;
+            // A pasta foi relida por baixo dos resultados sem ler as etiquetas: lê agora.
+            tags::scan(hwnd, WM_TAGS, &t.folder, &t.items);
+        }
+    }
+
+    /// Esc ou o × da busca: limpa o texto e volta à pasta.
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_focus = false;
+        self.stop_search();
+        self.rearrange();
+    }
+
+    /// Chegou um lote da busca `b.id`, de qualquer aba desta janela (as de segundo plano
+    /// também guardam os resultados).
+    fn found_batch(&mut self, b: search::Batch) {
+        let Some(i) = self.tabs.iter().position(|t| t.job.as_ref().is_some_and(|j| j.id == b.id)) else { return };
+        let cur = std::mem::replace(&mut self.cur, i);
+        self.apply_batch(b);
+        self.cur = cur;
+        if i == cur {
+            self.redraw();
+        }
+    }
+
+    fn apply_batch(&mut self, b: search::Batch) {
+        // Etiquetas dos resultados (caminhos de várias pastas), numa passada à parte.
+        if b.ok {
+            tags::scan_found(self.hwnd, WM_TAGS, &b.items);
+        }
+        let t = &mut **self;
+        if b.done {
+            t.job = None;
+        }
+        if !b.ok {
+            // O Windows não abriu a busca: fica o filtro por nome na pasta.
+            if t.found.is_some() {
+                self.stop_search();
+                self.rearrange();
+            }
+            return;
+        }
+        match &mut t.found {
+            Some(f) if f.replace => {
+                f.replace = false;
+                f.full = b.full;
+                t.items = b.items;
+                t.scroll = 0.0;
+            }
+            Some(f) => {
+                f.full |= b.full;
+                t.items.extend(b.items);
+            }
+            None => {
+                let folder = std::mem::replace(&mut t.items, b.items);
+                t.found = Some(Found { folder, full: b.full, replace: false });
+                t.scroll = 0.0;
+            }
+        }
+        self.rearrange();
+    }
+
+    /// Renomeado nos resultados da busca: troca o item no lugar (a busca não é refeita).
+    fn renamed(&mut self, old: &str, name: &str) {
+        let new = Path::new(old).with_file_name(name).to_string_lossy().into_owned();
+        let t = &mut **self;
+        if let Some(e) = t.items.iter_mut().find(|e| e.file == old) {
+            e.set_name(name, new.clone());
+        }
+        if t.sel.remove(old) {
+            t.sel.insert(new.clone());
+        }
+        for k in [&mut t.anchor, &mut t.cursor] {
+            if k.as_deref() == Some(old) {
+                *k = Some(new.clone());
+            }
+        }
+        self.rearrange();
+    }
+
+    /// Caminho do rodapé: a pasta aberta ou, nos resultados da busca, a pasta do item
+    /// selecionado.
+    pub(crate) fn footer_path(&self) -> PathBuf {
+        if self.found.is_some()
+            && let Some(p) = self.focus_pos().and_then(|p| self.entry(p).folder().map(Path::to_path_buf))
+        {
+            return p;
+        }
+        self.folder.clone()
+    }
+
     // ---- Renomear ------------------------------------------------------------------------
 
     fn start_rename(&mut self) {
@@ -1375,10 +1564,12 @@ impl Win {
             }
         };
         unsafe {
+            // Nos resultados da busca, `file` é o caminho completo: a caixa fica só com o nome.
+            let leaf = Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
             let Ok(edit) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
-                &HSTRING::from(file.as_str()),
+                &HSTRING::from(leaf.as_str()),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 x as i32,
                 y as i32,
@@ -1395,7 +1586,7 @@ impl Win {
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             // Seleciona o nome sem a extensão, como o Finder.
             let entry = &self.items[self.view[pos]];
-            let stem = if entry.dir { file.encode_utf16().count() } else { Path::new(file).file_stem().map(|s| s.to_string_lossy().encode_utf16().count()).unwrap_or(0) };
+            let stem = if entry.dir { leaf.encode_utf16().count() } else { Path::new(&leaf).file_stem().map(|s| s.to_string_lossy().encode_utf16().count()).unwrap_or(0) };
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
             let _ = SetWindowSubclass(edit, Some(edit_proc), 1, self.hwnd.0 as usize);
             let _ = SetFocus(Some(edit));
@@ -1681,14 +1872,15 @@ impl Win {
 
     /// Divisória à esquerda de `col` arrastada `dx` px: a coluna da esquerda ganha o que esta
     /// perde. Se a da esquerda é o Nome, ele fica com o resto. Larguras mínimas nas duas.
-    fn drag_column(&mut self, col: Col, dx: f32, start: [f32; 3], name: f32) {
+    fn drag_column(&mut self, col: Col, dx: f32, start: [f32; 4], name: f32) {
         const MIN: f32 = 50.0;
-        // Abaixo disso o Tipo sai da lista (veja `view::list_columns`).
+        // Abaixo disso o Tipo (e, na busca, a Pasta) sai da lista (veja `view::list_columns`).
         const MIN_NAME: f32 = 200.0;
         let slot = |c: Col| match c {
             Col::Modified => Some(0),
             Col::Size => Some(1),
             Col::Kind => Some(2),
+            Col::Folder => Some(3),
             Col::Name => None,
         };
         let Some(i) = slot(col) else { return };
@@ -1793,12 +1985,16 @@ impl Win {
                 self.add_tab(folder, true);
             }
             Hit::PathCopy => {
-                let text = self.path_edit.clone().unwrap_or_else(|| self.folder.to_string_lossy().into_owned());
+                let text = self.path_edit.clone().unwrap_or_else(|| self.footer_path().to_string_lossy().into_owned());
                 crate::launcher::copy_text(&text);
             }
-            Hit::SearchClear => {
-                self.search.clear();
-                self.rearrange();
+            Hit::SearchClear => self.clear_search(),
+            Hit::ScopePc | Hit::ScopeHere => {
+                let pc = hit == Hit::ScopePc;
+                if self.scope_pc != pc {
+                    self.scope_pc = pc;
+                    self.start_search();
+                }
             }
             Hit::Place(i) => {
                 if let Some(p) = self.places.get(i) {
@@ -1866,9 +2062,7 @@ impl Win {
         }
         if self.search_focus {
             if vk == VK_ESCAPE.0 {
-                self.search.clear();
-                self.search_focus = false;
-                self.rearrange();
+                self.clear_search();
             } else if vk == VK_RETURN.0 || vk == VK_DOWN.0 {
                 self.search_focus = false;
                 if !self.view.is_empty() {
@@ -1893,6 +2087,11 @@ impl Win {
         }
         let names = self.selected();
         let cmd = match vk {
+            // Esc com busca volta à pasta (no modo escolher, só depois cancela o diálogo).
+            v if v == VK_ESCAPE.0 && !self.search.is_empty() => {
+                self.clear_search();
+                None
+            }
             // Modo escolher: Esc cancela; Enter entra na pasta selecionada ou escolhe.
             v if v == VK_ESCAPE.0 && self.pick.is_some() => {
                 self.finish(None);
@@ -1919,6 +2118,10 @@ impl Win {
             v if ctrl && v == b'X' as u16 && !names.is_empty() => Some(Cmd::Verb("cut", names, false)),
             v if ctrl && v == b'V' as u16 => Some(Cmd::Verb("paste", Vec::new(), false)),
             v if ctrl && shift && v == b'N' as u16 => {
+                // A pasta nova nasce na pasta aberta: sai da busca para vê-la.
+                if !self.search.is_empty() {
+                    self.clear_search();
+                }
                 if let Some(name) = shell::new_folder(&self.folder) {
                     self.then_select = Some((name, true));
                     self.reload();
@@ -1962,6 +2165,10 @@ impl Win {
             }
             v if ctrl && v == b'R' as u16 || v == VK_F5.0 => {
                 self.reload();
+                // Com busca, ela é refeita também.
+                if !self.search.trim().is_empty() {
+                    self.start_search();
+                }
                 None
             }
             // Ctrl+Shift+. mostra ou esconde os ocultos (o atalho do Finder).
@@ -2063,7 +2270,8 @@ impl Win {
             return;
         }
         p.follow = Some(one.clone());
-        set_pick_name(edit, one);
+        let leaf = Path::new(one).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        set_pick_name(edit, &leaf);
     }
 
     /// Põe a caixa do nome dentro do campo desenhado na faixa de baixo.
@@ -2317,8 +2525,7 @@ impl Win {
             } else if !c.is_control() {
                 self.search.push(c);
             }
-            self.scroll = 0.0;
-            self.rearrange();
+            self.search_changed();
         } else if !c.is_control() && !key_down(VK_CONTROL.0) {
             self.type_ahead(c);
         }
@@ -2482,8 +2689,12 @@ fn run(hwnd: HWND, cmd: Cmd) {
         Cmd::Rename(old, new) => {
             if let Some(name) = shell::rename(hwnd, &folder, &old, &new) {
                 with_win(hwnd, |w| {
-                    w.then_select = Some((name, false));
-                    w.reload();
+                    if w.found.is_some() {
+                        w.renamed(&old, &name);
+                    } else {
+                        w.then_select = Some((name, false));
+                        w.reload();
+                    }
                 });
             }
         }
@@ -2936,6 +3147,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_win(hwnd, |w| {
                     if wp.0 == TIMER_CHANGED {
                         w.reload();
+                    } else if wp.0 == TIMER_SEARCH {
+                        if w.search_due {
+                            w.start_search();
+                        }
                     } else {
                         w.redraw();
                     }
@@ -2976,6 +3191,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CHANGED => {
                 SetTimer(Some(hwnd), TIMER_CHANGED, 300, None);
+                LRESULT(0)
+            }
+            WM_FOUND => {
+                let batch = Box::from_raw(lp.0 as *mut search::Batch);
+                with_win(hwnd, |w| w.found_batch(*batch));
                 LRESULT(0)
             }
             WM_DIMS => {

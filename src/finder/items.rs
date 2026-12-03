@@ -65,6 +65,35 @@ impl Entry {
             Want::Thumb
         }
     }
+
+    /// Pasta onde o item está, nos resultados da busca (lá `file` é o caminho completo).
+    pub fn folder(&self) -> Option<&Path> {
+        let p = Path::new(&self.file);
+        if p.is_absolute() { p.parent() } else { None }
+    }
+
+    /// Renomeado no disco (resultado da busca): nome e caminho novos.
+    pub fn set_name(&mut self, name: &str, file: String) {
+        self.name = name.to_string();
+        self.file = file;
+        self.wide = name.encode_utf16().chain([0]).collect();
+    }
+}
+
+const REMOTE: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_OFFLINE.0;
+
+/// Item achado pela busca no índice: `file` é o caminho completo (os itens vêm de várias
+/// pastas). `kinds`: tipos já consultados, por extensão.
+pub fn found(path: &Path, attrs: u32, size: u64, modified: u64, kinds: &mut HashMap<String, String>) -> Entry {
+    let file = path.to_string_lossy().into_owned();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
+    let dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let hidden = attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 || name.starts_with('.');
+    let ext = if dir { String::from("\\") } else { extension(&name) };
+    let kind = kinds.entry(ext).or_insert_with_key(|ext| type_name(ext, dir)).clone();
+    let wide = name.encode_utf16().chain([0]).collect();
+    let (cloud, remote) = (!dir && attrs & REMOTE != 0, attrs & REMOTE != 0);
+    Entry { name, file, dir, size: if dir { 0 } else { size }, modified, kind, hidden, cloud, remote, wide }
 }
 
 /// Lista a pasta. Erro: código do Windows (acesso negado, pasta sumiu...).
@@ -95,7 +124,6 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, u32> {
                 let custom = dir && attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0;
                 let name = if custom { display_name(&folder.join(&file)).unwrap_or_else(|| file.clone()) } else { file.clone() };
                 let ext = if dir { String::from("\\") } else { extension(&file) };
-                let remote = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_OFFLINE.0;
                 let kind = kinds.entry(ext).or_insert_with_key(|ext| type_name(ext, dir)).clone();
                 let mut wide: Vec<u16> = name.encode_utf16().collect();
                 wide.push(0);
@@ -107,8 +135,8 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, u32> {
                     modified: ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64,
                     kind,
                     hidden,
-                    cloud: !dir && attrs & remote != 0,
-                    remote: attrs & remote != 0,
+                    cloud: !dir && attrs & REMOTE != 0,
+                    remote: attrs & REMOTE != 0,
                     wide,
                 });
             }
@@ -160,6 +188,8 @@ pub enum Col {
     Modified,
     Size,
     Kind,
+    /// Pasta do item (só nos resultados da busca no índice).
+    Folder,
 }
 
 /// Índices dos itens visíveis (filtro e ocultos), em ordem. Pastas sempre antes dos arquivos.
@@ -178,6 +208,10 @@ pub fn arrange(items: &[Entry], filter: &str, show_hidden: bool, col: Col, asc: 
                 Col::Modified => a.modified.cmp(&b.modified),
                 Col::Size => a.size.cmp(&b.size),
                 Col::Kind => a.kind.to_lowercase().cmp(&b.kind.to_lowercase()),
+                Col::Folder => {
+                    let folder = |e: &Entry| e.folder().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    folder(a).cmp(&folder(b))
+                }
             }
             .then_with(|| by_name(a, b));
             if asc { o } else { o.reverse() }
@@ -376,28 +410,30 @@ fn prefs_path() -> PathBuf {
 
 const COLUMNS_KEY: &str = "colunas";
 /// Data, Tamanho e Tipo, sem escala.
-const DEFAULT_COLUMNS: [f32; 3] = [160.0, 84.0, 150.0];
+const DEFAULT_COLUMNS: [f32; 4] = [160.0, 84.0, 150.0, 170.0];
 
-/// Larguras salvas das colunas Data, Tamanho e Tipo (`colunas=160,84,150`).
-pub fn load_columns() -> [f32; 3] {
+/// Larguras salvas das colunas Data, Tamanho, Tipo e Pasta (`colunas=160,84,150,170`; a Pasta
+/// só aparece nos resultados da busca, e arquivos antigos sem ela ficam com o padrão).
+pub fn load_columns() -> [f32; 4] {
     let text = std::fs::read_to_string(prefs_path()).unwrap_or_default();
     let Some(value) = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == COLUMNS_KEY).map(|(_, v)| v) else {
         return DEFAULT_COLUMNS;
     };
     let nums: Vec<f32> = value.split(',').filter_map(|n| n.trim().parse().ok()).collect();
     match nums[..] {
-        [a, b, c] => [a, b, c].map(|w: f32| w.clamp(50.0, 800.0)),
+        [a, b, c] => [a, b, c, DEFAULT_COLUMNS[3]].map(|w: f32| w.clamp(50.0, 800.0)),
+        [a, b, c, d] => [a, b, c, d].map(|w: f32| w.clamp(50.0, 800.0)),
         _ => DEFAULT_COLUMNS,
     }
 }
 
 /// Guarda as larguras (as outras linhas do arquivo ficam como estão).
-pub fn save_columns(w: [f32; 3]) {
+pub fn save_columns(w: [f32; 4]) {
     let path = prefs_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> =
         text.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != COLUMNS_KEY)).map(String::from).collect();
-    lines.push(format!("{COLUMNS_KEY}={:.0},{:.0},{:.0}", w[0], w[1], w[2]));
+    lines.push(format!("{COLUMNS_KEY}={:.0},{:.0},{:.0},{:.0}", w[0], w[1], w[2], w[3]));
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -632,6 +668,16 @@ mod tests {
         assert_eq!(desc, ["Zeta", "alfa", "b2.txt", "b10.txt"]);
         let found: Vec<&str> = arrange(&items, "B1", false, Col::Name, true).into_iter().map(|i| items[i].name.as_str()).collect();
         assert_eq!(found, ["b10.txt"]);
+    }
+
+    #[test]
+    fn search_results_keep_their_folder() {
+        let mut kinds = HashMap::new();
+        let e = found(Path::new(r"C:\Docs\a.txt"), FILE_ATTRIBUTE_NORMAL.0, 7, 0, &mut kinds);
+        assert_eq!((e.name.as_str(), e.dir, e.size), ("a.txt", false, 7));
+        assert_eq!(e.folder(), Some(Path::new(r"C:\Docs")));
+        assert_eq!(e.path(Path::new(r"D:\Outra")), Path::new(r"C:\Docs\a.txt"));
+        assert_eq!(entry("b.txt", false, 1).folder(), None);
     }
 
     #[test]
