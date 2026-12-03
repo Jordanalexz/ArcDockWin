@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
     IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
 };
@@ -156,6 +156,9 @@ enum Kind {
     Keyboard,
     /// Bateria (glifo e %) ou só o botão de energia; o clique abre o menu de energia.
     Power,
+    /// Nome do app em foco (o menu do app) e cada menu dele, pela ordem na barra.
+    AppName,
+    AppMenu(usize),
 }
 
 /// Glifo do botão de energia (PowerButton), no lugar da bateria quando não há uma.
@@ -230,11 +233,14 @@ struct Bar {
     bits: *mut u8,
     dwrite: IDWriteFactory,
     text_fmt: IDWriteTextFormat,
+    bold_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
     /// Ícones da bandeja (os ocultos ficam na lista, mas fora da barra).
     tray: Vec<TrayEntry>,
     items: Vec<Item>,
     hot: Option<Kind>,
+    /// Menu do app aberto agora (fica realçado enquanto o menu está na tela).
+    menu_open: Option<Kind>,
     tracking: bool,
     /// App em tela cheia: a barra sai da frente.
     fullscreen: bool,
@@ -298,11 +304,11 @@ impl Bar {
             let icons = if has(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
             let locale = HSTRING::from(crate::i18n::text_locale());
             let locale_ptr = PCWSTR::from_raw(locale.as_ptr());
-            let format = |family: PCWSTR, size: f32| -> windows::core::Result<IDWriteTextFormat> {
+            let format_w = |family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT| -> windows::core::Result<IDWriteTextFormat> {
                 let f = dwrite.CreateTextFormat(
                     family,
                     None::<&IDWriteFontCollection>,
-                    DWRITE_FONT_WEIGHT_NORMAL,
+                    weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size * scale,
@@ -312,7 +318,10 @@ impl Bar {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 Ok(f)
             };
+            let format = |family: PCWSTR, size: f32| format_w(family, size, DWRITE_FONT_WEIGHT_NORMAL);
             let text_fmt = format(family, 12.0)?;
+            // Nome do app nos menus, em negrito como no macOS.
+            let bold_fmt = format_w(family, 12.0, DWRITE_FONT_WEIGHT_BOLD)?;
             let icon_fmt = format(icons, 14.0)?;
             icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
@@ -338,10 +347,12 @@ impl Bar {
                 bits: bits as *mut u8,
                 dwrite,
                 text_fmt,
+                bold_fmt,
                 icon_fmt,
                 tray: Vec::new(),
                 items: Vec::new(),
                 hot: None,
+                menu_open: None,
                 tracking: false,
                 fullscreen: false,
                 app_color: None,
@@ -614,6 +625,22 @@ impl Bar {
                     self.glyph_item(&mut items, 0.0, Kind::Power, &[(GLYPH_POWER, 1.0)]);
                 }
             },
+            // Nome do app em negrito e os títulos dos menus, cada um clicável.
+            Module::AppMenu => {
+                if let Some((name, titles)) = crate::appmenu::bar_titles() {
+                    let mut x = 0.0;
+                    let entries = std::iter::once((Kind::AppName, name, &self.bold_fmt))
+                        .chain(titles.into_iter().enumerate().map(|(i, t)| (Kind::AppMenu(i), t, &self.text_fmt)));
+                    for (kind, text, fmt) in entries {
+                        let wide: Vec<u16> = text.encode_utf16().collect();
+                        if let Some(t) = self.text_layout(&wide, fmt, 1000.0) {
+                            let r = x + Self::text_width(&t) + 2.0 * pad;
+                            items.push(Item { kind, l: x, r, text: vec![(t, x + pad, 1.0)] });
+                            x = r;
+                        }
+                    }
+                }
+            }
             // Logo do provedor (desenhado em `redraw`) + % da sessão de 5 h.
             Module::Claude | Module::Codex => {
                 let p = if m == Module::Claude { Provider::Claude } else { Provider::Codex };
@@ -772,7 +799,7 @@ impl Bar {
         let bar = self.rect;
         let active =
             self.items.iter().map(|it| it.kind).find(|&k| panel_for(k).is_some_and(|(key, _)| panel::is_open_in(key, bar)));
-        let highlighted = self.hot.or(active);
+        let highlighted = self.menu_open.or(self.hot).or(active);
         if let Some((i, it)) = self.items.iter().enumerate().find(|(_, i)| Some(i.kind) == highlighted) {
             let hover = if item_light[i] { [0, 0, 0, 24] } else { [255, 255, 255, 36] };
             let m = 2.0 * s;
@@ -941,7 +968,7 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
         Kind::Usage(Provider::Claude) => ("claude", || Box::new(crate::usage::UsagePanel::new(Provider::Claude))),
         Kind::Usage(Provider::Codex) => ("codex", || Box::new(crate::usage::UsagePanel::new(Provider::Codex))),
         Kind::Power => ("power", || Box::new(crate::power::PowerPanel { battery: true })),
-        Kind::Tray(_) | Kind::Desktop | Kind::Keyboard => return None,
+        Kind::Tray(_) | Kind::Desktop | Kind::Keyboard | Kind::AppName | Kind::AppMenu(_) => return None,
     })
 }
 
@@ -1201,6 +1228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match hit {
                     Some((Kind::Tray(_), _)) => tray_click(hwnd, lp, TrayButton::Left),
                     Some((Kind::Desktop, _)) => crate::apps::show_desktop(),
+                    Some((kind @ (Kind::AppName | Kind::AppMenu(_)), _)) => open_app_menu(hwnd, kind),
                     Some((Kind::Keyboard, _)) => {
                         // Fora do borrow da barra: o menu roda um laço de mensagens.
                         if let Some(anchor) = with_bar(hwnd, |b| b.anchor(Kind::Keyboard)) {
@@ -1364,6 +1392,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+/// Abre o menu do app sob o título `kind` e segue para o vizinho quando o ponteiro ou as
+/// setas trocam de menu. Fora do borrow da barra: o menu roda um laço de mensagens.
+fn open_app_menu(hwnd: HWND, kind: Kind) {
+    let to_which = |k: Kind| match k {
+        Kind::AppMenu(i) => Some(crate::appmenu::Which::Menu(i)),
+        Kind::AppName => Some(crate::appmenu::Which::Name),
+        _ => None,
+    };
+    let mut kind = kind;
+    loop {
+        let Some(which) = to_which(kind) else { break };
+        let Some((anchor, zones)) = with_bar(hwnd, |b| {
+            let it = b.items.iter().find(|i| i.kind == kind)?;
+            let anchor = POINT { x: b.rect.left + it.l.round() as i32, y: b.rect.bottom };
+            let zones = b
+                .items
+                .iter()
+                .filter_map(|i| {
+                    let rect = RECT {
+                        left: b.rect.left + i.l.round() as i32,
+                        top: b.rect.top,
+                        right: b.rect.left + i.r.round() as i32,
+                        bottom: b.rect.bottom,
+                    };
+                    to_which(i.kind).map(|w| (rect, w))
+                })
+                .collect();
+            b.menu_open = Some(kind);
+            b.redraw();
+            Some((anchor, zones))
+        })
+        .flatten() else {
+            break;
+        };
+        let next = crate::appmenu::open(hwnd, which, anchor, zones);
+        with_bar(hwnd, |b| {
+            b.menu_open = None;
+            b.hot = None;
+            b.redraw();
+        });
+        kind = match next {
+            Some(crate::appmenu::Which::Menu(i)) => Kind::AppMenu(i),
+            Some(crate::appmenu::Which::Name) => Kind::AppName,
+            None => break,
+        };
+    }
+}
+
+/// O app em foco mudou: relê o nome e os menus e refaz as barras se algo mudou.
+fn update_app_menu(fg: HWND) {
+    if config::module_on(Module::AppMenu) && crate::appmenu::foreground_changed(fg) {
+        for_bars(|b| {
+            b.relayout();
+            b.redraw();
+        });
     }
 }
 
@@ -1555,6 +1641,7 @@ pub fn create() {
         SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
         update_keyboard();
         update_battery();
+        update_app_menu(GetForegroundWindow());
         crate::bluetooth::watch(hwnd);
         // Eventos de janela (foco, minimizar, mover, maximizar) relêem a cor do app.
         let hooks = [
@@ -1632,5 +1719,6 @@ unsafe extern "system" fn on_window_event(
     // Cada app tem o próprio layout: a sigla acompanha a troca de app na hora.
     if event == EVENT_SYSTEM_FOREGROUND {
         update_keyboard();
+        update_app_menu(hwnd);
     }
 }
