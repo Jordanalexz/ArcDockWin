@@ -381,3 +381,5 @@ Deseja encerrar “{}” (PID {})?	Quit “{}” (PID {})?
 O que não estiver salvo nesse processo será perdido.	Any unsaved work in this process will be lost.
 Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	Not allowed to quit “{}”. System processes and processes of other users can only be quit by an administrator.
 Não foi possível encerrar “{}”.	Couldn't quit “{}”.
+Abrir com {app}	Open with {app}
+Arquivo na nuvem, ainda não baixado: abra para baixar.	Cloud file, not downloaded yet: open it to download.

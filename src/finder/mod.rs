@@ -11,6 +11,7 @@
 pub mod explorer;
 pub mod dialogs;
 mod items;
+mod preview;
 mod shell;
 mod view;
 
@@ -45,7 +46,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -210,6 +211,9 @@ pub(crate) struct Win {
     rename: Option<(HWND, String)>,
     edit_font: Option<HFONT>,
     typed: (String, Option<Instant>),
+    /// O Espaço abriu ou fechou a pré-visualização: o caractere dele não vai para a busca
+    /// por digitação.
+    space_eaten: bool,
     free: Option<u64>,
     /// Depois de ler a pasta: seleciona este item (e abre a edição do nome se pedido).
     then_select: Option<(String, bool)>,
@@ -528,6 +532,7 @@ fn open_window(target: &Path, reveal: bool, near: Option<HWND>) -> Option<HWND> 
             rename: None,
             edit_font: None,
             typed: (String::new(), None),
+            space_eaten: false,
             free: None,
             then_select: None,
             col_w: items::load_columns(),
@@ -918,6 +923,11 @@ impl Win {
         self.select_to(next.clamp(0, n - 1) as usize, shift);
     }
 
+    /// No meio de uma busca por digitação (aí o Espaço faz parte do nome).
+    fn typing_ahead(&self) -> bool {
+        !self.typed.0.is_empty() && self.typed.1.is_some_and(|t| t.elapsed().as_millis() <= 900)
+    }
+
     /// Digitar o começo do nome pula para o item (como no Finder e no Explorador).
     fn type_ahead(&mut self, c: char) {
         let now = Instant::now();
@@ -1029,8 +1039,45 @@ impl Win {
     pub(crate) fn redraw(&mut self) {
         view::draw(self);
         self.place_pick_edit();
+        self.preview_sync();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    // ---- Pré-visualização (barra de espaço) ------------------------------------------------
+
+    /// Item principal da seleção (o que a prévia mostra e o que Abrir escolhe): o do cursor, se
+    /// selecionado; senão o primeiro selecionado na ordem da vista.
+    fn focus_pos(&self) -> Option<usize> {
+        self.cursor
+            .as_deref()
+            .filter(|c| self.sel.contains(*c))
+            .and_then(|c| self.pos_of(c))
+            .or_else(|| (0..self.view.len()).find(|&p| self.sel.contains(&self.entry(p).file)))
+    }
+
+    fn toggle_preview(&mut self) {
+        if preview::is_open(self.hwnd) {
+            preview::close();
+        } else if let Some(pos) = self.focus_pos() {
+            preview::open(self.hwnd, preview::Item::new(self.entry(pos), &self.folder));
+        }
+    }
+
+    /// Com a prévia aberta, ela acompanha a seleção (setas, clique); sem seleção, fecha.
+    fn preview_sync(&self) {
+        if !preview::is_open(self.hwnd) {
+            return;
+        }
+        match self.focus_pos() {
+            Some(pos) => {
+                let e = self.entry(pos);
+                if !preview::showing(&e.path(&self.folder)) {
+                    preview::show(self.hwnd, preview::Item::new(e, &self.folder));
+                }
+            }
+            None => preview::close(),
         }
     }
 
@@ -1315,7 +1362,8 @@ impl Win {
         }
     }
 
-    fn key(&mut self, vk: u16) -> Option<Cmd> {
+    /// Tecla na janela (fora das caixas de texto do Windows). `repeat`: tecla segurada.
+    fn key(&mut self, vk: u16, repeat: bool) -> Option<Cmd> {
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         if self.path_edit.is_some() {
@@ -1335,6 +1383,19 @@ impl Win {
                 }
             }
             self.redraw();
+            return None;
+        }
+        // Espaço abre e fecha a pré-visualização; com ela aberta, Esc só fecha a prévia (no
+        // modo escolher não cancela o diálogo).
+        if vk == VK_SPACE.0 && !ctrl && !self.typing_ahead() {
+            self.space_eaten = true;
+            if !repeat {
+                self.toggle_preview();
+            }
+            return None;
+        }
+        if vk == VK_ESCAPE.0 && preview::is_open(self.hwnd) {
+            preview::close();
             return None;
         }
         let names = self.selected();
@@ -1531,13 +1592,7 @@ impl Win {
             return;
         }
         // O item do cursor, se selecionado; senão o primeiro selecionado na ordem da vista.
-        let pos = self
-            .cursor
-            .as_deref()
-            .filter(|c| self.sel.contains(*c))
-            .and_then(|c| self.pos_of(c))
-            .or_else(|| (0..self.view.len()).find(|&p| self.sel.contains(&self.entry(p).file)));
-        let Some(pos) = pos else { return };
+        let Some(pos) = self.focus_pos() else { return };
         let e = self.entry(pos).clone();
         let path = e.path(&self.folder);
         if e.dir {
@@ -1733,6 +1788,9 @@ impl Win {
     }
 
     fn char(&mut self, c: char) {
+        if c == ' ' && std::mem::take(&mut self.space_eaten) {
+            return;
+        }
         if self.path_edit.is_some() {
             if c == '\u{8}' {
                 if self.path_all {
@@ -2238,7 +2296,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                if let Some(c) = with_win(hwnd, |w| w.key(wp.0 as u16)).flatten() {
+                let repeat = (lp.0 >> 30) & 1 == 1;
+                if let Some(c) = with_win(hwnd, |w| w.key(wp.0 as u16, repeat)).flatten() {
                     run(hwnd, c);
                 }
                 with_win(hwnd, |w| w.pick_follow());

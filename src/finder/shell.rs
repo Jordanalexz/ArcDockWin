@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
     SEE_MASK_INVOKEIDLIST, SHBindToObject, SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister,
     SHCNE_ALLEVENTS, SHCNRF_InterruptLevel, SHCNRF_ShellLevel, SHCreateItemFromParsingName, SHDoDragDrop,
     SHELLEXECUTEINFOW, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHParseDisplayName, SIIGBF, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, ShellExecuteExW,
+    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, TPM_RETURNCMD,
@@ -291,13 +291,26 @@ pub fn unwatch(id: u32) {
 
 // ---- Miniaturas -------------------------------------------------------------------------
 
+/// O que pedir ao Shell para um item.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Want {
+    /// Só o ícone do tipo (pastas).
+    Icon,
+    /// A miniatura, se o arquivo tiver uma (fotos, vídeos, PDFs); senão o ícone.
+    Thumb,
+    /// Arquivo de nuvem ainda não baixado: só a miniatura que já está no cache do Windows
+    /// (gerar uma lendo o arquivo dispararia o download); senão o ícone.
+    Cached,
+    /// Só a miniatura, sem cair no ícone (prévia grande): falha se o arquivo não tiver uma.
+    Large,
+}
+
 /// Pedido de ícone ou miniatura.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct IconKey {
     pub path: PathBuf,
     pub px: u32,
-    /// Só o ícone do tipo (lista); senão a miniatura (fotos, vídeos, PDFs).
-    pub icon_only: bool,
+    pub want: Want,
 }
 
 /// Resposta entregue à janela (o ponteiro vai no LPARAM da mensagem).
@@ -377,9 +390,16 @@ fn worker() {
 fn load(key: &IconKey) -> Option<Pixmap> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(key.path.as_os_str()), None).ok()?;
-        let flags: SIIGBF = if key.icon_only { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT };
         let px = key.px as i32;
-        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
+        let size = SIZE { cx: px, cy: px };
+        let get = |flags: SIIGBF| factory.GetImage(size, flags);
+        let hbmp = match key.want {
+            Want::Icon => get(SIIGBF_ICONONLY),
+            Want::Thumb => get(SIIGBF_RESIZETOFIT),
+            Want::Cached => get(SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_INCACHEONLY.0)).or_else(|_| get(SIIGBF_ICONONLY)),
+            Want::Large => get(SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_THUMBNAILONLY.0)),
+        }
+        .ok()?;
         let pm = crate::apps::hbitmap_to_pixmap(hbmp);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let mut pm = pm?;

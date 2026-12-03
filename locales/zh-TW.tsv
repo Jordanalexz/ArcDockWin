@@ -356,3 +356,5 @@ Deseja encerrar “{}” (PID {})?	要結束「{}」(PID {}) 嗎？
 O que não estiver salvo nesse processo será perdido.	此處理程序中未儲存的內容將會遺失。
 Sem permissão para encerrar “{}”. Processos do sistema ou de outros usuários só podem ser encerrados por um administrador.	沒有權限結束「{}」。系統或其他使用者的處理程序只能由系統管理員結束。
 Não foi possível encerrar “{}”.	無法結束「{}」。
+Abrir com {app}	以 {app} 開啟
+Arquivo na nuvem, ainda não baixado: abra para baixar.	雲端檔案，尚未下載：開啟即可下載。
