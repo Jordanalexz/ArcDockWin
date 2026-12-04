@@ -17,26 +17,18 @@ use windows::core::{BOOL, PWSTR};
 
 use crate::i18n::tr;
 
-/// Partes do Windows, lançadores/lojas/anti-cheat, programas que quebraram com a DLL e os
-/// do próprio ArcDockWin. Nomes em minúsculas.
+/// Peças do Windows sem janela de programa, lançadores/lojas/anti-cheat (injetar DLL perto de
+/// anti-cheat pode render banimento) e o próprio ArcDockWin. Nomes em minúsculas.
 const BLOCKED_EXES: &[&str] = &[
-    // Windows
-    "explorer.exe",
+    // Peças do Windows sem janela de programa (menu Iniciar, busca, tela de bloqueio, UAC...)
     "dwm.exe",
-    "applicationframehost.exe",
     "textinputhost.exe",
     "lockapp.exe",
     "shellexperiencehost.exe",
-    "systemsettings.exe",
-    "taskmgr.exe",
     "searchhost.exe",
     "searchapp.exe",
     "startmenuexperiencehost.exe",
-    "snippingtool.exe",
     "screenclippinghost.exe",
-    "conhost.exe",
-    "openconsole.exe",
-    "windowsterminal.exe",
     "credentialuibroker.exe",
     "consent.exe",
     "logonui.exe",
@@ -99,13 +91,6 @@ const BLOCKED_EXES: &[&str] = &[
     "overwolfbrowser.exe",
     "medal.exe",
     "medalencoder.exe",
-    // Quebraram com a DLL
-    "adobe premiere pro.exe",
-    "vlc.exe",
-    "geforcenow.exe",
-    "peazip.exe",
-    "sldworks.exe",
-    "outlook.exe",
     // ArcDockWin
     "arcdockwin.exe",
 ];
@@ -145,24 +130,6 @@ const GAME_MARKS: &[&str] = &[
     "battleye",
 ];
 
-/// Chromium/Electron (fora desta versão): navegadores pelo nome ou 2+ destes ao lado do .exe.
-const BROWSERS: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "msedgewebview2.exe",
-    "brave.exe",
-    "vivaldi.exe",
-    "opera.exe",
-    "opera_gx.exe",
-    "chromium.exe",
-    "thorium.exe",
-    "arc.exe",
-    "yandex.exe",
-    "browser.exe",
-];
-const CHROMIUM_FILES: &[&str] =
-    &["resources.pak", "chrome_100_percent.pak", "icudtl.dat", "v8_context_snapshot.bin", "snapshot_blob.bin"];
-
 /// Classes de janela de motores de jogo: o processo inteiro passa a ser recusado.
 pub const ENGINE_CLASSES: &[&str] = &[
     "UnrealWindow",
@@ -195,6 +162,8 @@ pub struct ProcInfo {
 
 pub struct Filter {
     self_elevated: bool,
+    /// Ajudante de administrador: só processos elevados.
+    admin: bool,
     /// `mac_buttons_only`: se não estiver vazia, só esses .exe.
     only: Vec<String>,
     user: Vec<String>,
@@ -252,6 +221,7 @@ impl Filter {
         let only = crate::config::mac_buttons_only();
         Filter {
             self_elevated: unsafe { elevated(GetCurrentProcess()) }.unwrap_or(false),
+            admin: super::admin::is_admin(),
             only,
             user: read_list(&path),
             user_stamp: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
@@ -312,7 +282,8 @@ impl Filter {
                 && container != 0;
             let is_elevated = elevated_token(token);
             let _ = CloseHandle(token);
-            if is_container || (is_elevated.unwrap_or(true) && !self.self_elevated) {
+            let is_elevated = is_elevated.unwrap_or(true);
+            if is_container || (self.admin && !is_elevated) || (!self.admin && is_elevated && !self.self_elevated) {
                 return false;
             }
             let Some(path) = image_path(h) else { return false };
@@ -329,7 +300,7 @@ impl Filter {
         if path.contains("\\windowsapps\\") && (path.contains("microsoft.gaming") || path.contains("xbox")) {
             return false;
         }
-        if BLOCKED_EXES.contains(&name.as_str()) || BROWSERS.contains(&name.as_str()) {
+        if BLOCKED_EXES.contains(&name.as_str()) {
             return false;
         }
         if !GAME_DIR_EXCEPTIONS.contains(&name.as_str()) && GAME_DIRS.iter().any(|d| path.contains(d)) {
@@ -339,10 +310,7 @@ impl Filter {
             return false;
         }
         let Some(dir) = Path::new(&path).parent() else { return false };
-        if GAME_MARKS.iter().any(|f| dir.join(f).exists()) {
-            return false;
-        }
-        CHROMIUM_FILES.iter().filter(|f| dir.join(f).exists()).count() < 2
+        !GAME_MARKS.iter().any(|f| dir.join(f).exists())
     }
 }
 
@@ -363,7 +331,19 @@ unsafe fn elevated_token(token: HANDLE) -> Option<bool> {
     Some(e.TokenIsElevated != 0)
 }
 
-unsafe fn elevated(process: HANDLE) -> Option<bool> {
+/// O processo dono da janela é elevado? (Sem acesso conta como sim.)
+pub fn window_elevated(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let r = elevated(h);
+        let _ = CloseHandle(h);
+        r.unwrap_or(true)
+    }
+}
+
+pub unsafe fn elevated(process: HANDLE) -> Option<bool> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
@@ -398,13 +378,14 @@ mod tests {
     use super::*;
 
     fn filter() -> Filter {
-        Filter { self_elevated: false, only: vec![], user: vec!["\\jogos\\".into(), "foo".into()], user_stamp: None, user_checked: Instant::now() }
+        Filter { self_elevated: false, admin: false, only: vec![], user: vec!["\\jogos\\".into(), "foo".into()], user_stamp: None, user_checked: Instant::now() }
     }
 
     #[test]
     fn listas() {
         let f = filter();
-        assert!(!f.path_allowed("C:\\Windows\\explorer.exe"));
+        assert!(f.path_allowed("C:\\Windows\\explorer.exe"));
+        assert!(!f.path_allowed("C:\\Windows\\System32\\LogonUI.exe"));
         assert!(!f.path_allowed("D:\\SteamLibrary\\steamapps\\common\\X\\x.exe"));
         assert!(!f.path_allowed("C:\\Jogos\\a.exe"));
         assert!(!f.path_allowed("C:\\Apps\\FOO.exe"));

@@ -169,7 +169,8 @@ unsafe fn loader() -> Option<(Handle, HookProc)> {
                     break;
                 }
             }
-            if path[0] == 0 {
+            // Só a carregadora da mesma pasta desta DLL.
+            if path[0] == 0 || !crate::shared::same_dir(crate::OWN_PATH.get(), &path) {
                 return None;
             }
             m = LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

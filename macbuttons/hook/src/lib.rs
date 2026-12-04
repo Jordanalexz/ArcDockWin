@@ -32,6 +32,7 @@ mod guard;
 mod host;
 mod mem;
 mod paint;
+mod patch;
 mod scan;
 mod watch;
 mod win;

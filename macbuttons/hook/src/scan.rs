@@ -14,7 +14,7 @@ use core::ptr::{null_mut, read_volatile};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::ffi::*;
-use crate::shared::{MAGIC, MAP_NAME_W, PATH_LEN, SIZE, Shared, UNDO_MSG_W};
+use crate::shared::{MAGIC, MAP_NAME_ADMIN_W, MAP_NAME_W, PATH_LEN, SIZE, Shared, UNDO_MSG_W};
 
 const SCAN_MS: u32 = 400;
 
@@ -152,7 +152,8 @@ pub unsafe fn view() -> *const Shared {
         if next != 0 && (now.wrapping_sub(next) as i32) < 0 {
             return null_mut();
         }
-        let map = OpenFileMappingW(FILE_MAP_READ, 0, MAP_NAME_W.as_ptr());
+        let name = if crate::shared::is_admin_path(crate::OWN_PATH.get()) { MAP_NAME_ADMIN_W.as_ptr() } else { MAP_NAME_W.as_ptr() };
+        let map = OpenFileMappingW(FILE_MAP_READ, 0, name);
         let p = if map.is_null() { null_mut() } else { MapViewOfFile(map, FILE_MAP_READ, 0, 0, SIZE as usize) };
         if p.is_null() {
             if !map.is_null() {

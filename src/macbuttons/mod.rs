@@ -15,11 +15,15 @@
 //! - programas de 32 bits: o gancho é pedido ao hospedeiro de 32 bits (`host.rs`), que só é
 //!   iniciado quando aparece o primeiro desses programas.
 //!
+//! Programas elevados ficam com o ajudante de administrador (`admin.rs`), que roda este mesmo
+//! shell num processo elevado, só para eles.
+//!
 //! Desligar: publica "desligado" na memória compartilhada, manda desfazer a todas as janelas
 //! marcadas e solta os ganchos. Fechar o dock (ou reiniciar) só solta os ganchos: as janelas
 //! ficam com a barra (a DLL continua presa nelas) e o dock seguinte assume. Nos dois casos o
 //! hospedeiro de 32 bits, se estiver rodando, sai junto.
 
+pub mod admin;
 mod files;
 mod filter;
 mod host;
@@ -36,7 +40,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -55,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_THICKFRAME,
+    WS_THICKFRAME, WM_NCHITTEST,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
@@ -83,6 +89,7 @@ static WARNED_FULL: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(f
 pub fn config_changed() {
     if crate::config::mac_buttons() {
         start();
+        admin::launch();
     } else {
         stop(true);
     }
@@ -386,14 +393,11 @@ fn is_engine_class(hwnd: HWND) -> bool {
     ENGINE_CLASSES.iter().any(|c| class.starts_with(c))
 }
 
-/// Filtro de janela do shell (§2.2): raiz, sem `WS_CHILD`/`WS_EX_TOOLWINDOW`, barra padrão
-/// completa e com altura. Ainda escondida (criação), aceita barra ou borda de redimensionar.
+/// Filtro de janela do shell (§2.2): raiz, sem `WS_CHILD`/`WS_EX_TOOLWINDOW`, e barra padrão
+/// completa e com altura ou barra própria com os botões do programa no canto (modo cobrir da
+/// DLL). Ainda escondida (criação), aceita barra ou borda de redimensionar.
 unsafe fn candidate(hwnd: HWND, style: u32, ex: u32, creating: bool) -> bool {
     if style & WS_CHILD.0 != 0 || ex & WS_EX_TOOLWINDOW.0 != 0 {
-        return false;
-    }
-    // Chromium/Electron e apps de barra própria ficam de fora nesta versão.
-    if class_of(hwnd).starts_with("Chrome_WidgetWin") {
         return false;
     }
     let caption = style & WS_CAPTION.0 == WS_CAPTION.0;
@@ -401,7 +405,7 @@ unsafe fn candidate(hwnd: HWND, style: u32, ex: u32, creating: bool) -> bool {
         return (caption || style & WS_THICKFRAME.0 != 0) && ex & WS_EX_NOACTIVATE.0 == 0;
     }
     unsafe {
-        if !caption || !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
         let mut wr = Default::default();
@@ -409,7 +413,23 @@ unsafe fn candidate(hwnd: HWND, style: u32, ex: u32, creating: bool) -> bool {
         if GetWindowRect(hwnd, &mut wr).is_err() || !ClientToScreen(hwnd, &mut pt).as_bool() {
             return false;
         }
-        pt.y - wr.top >= MIN_CAPTION_PX
+        (caption && pt.y - wr.top >= MIN_CAPTION_PX) || own_buttons(hwnd, wr)
+    }
+}
+
+/// Barra própria: a janela diz que há um botão dela (minimizar, ampliar ou fechar) perto do
+/// canto de cima à direita? (O Windows 11 exige isso para o menu de encaixe.)
+unsafe fn own_buttons(hwnd: HWND, wr: RECT) -> bool {
+    const HT_BUTTONS: [usize; 3] = [8, 9, 20]; // HTMINBUTTON, HTMAXBUTTON, HTCLOSE
+    unsafe {
+        let mut r = wr;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32);
+        let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let (x, y) = (r.right - (12.0 * s) as i32, r.top.max(0) + (8.0 * s) as i32);
+        let lp = ((((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF)) as isize;
+        let mut res = 0usize;
+        let ok = SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lp), SMTO_ABORTIFHUNG, 100, Some(&mut res));
+        ok.0 != 0 && HT_BUTTONS.contains(&res)
     }
 }
 
@@ -462,7 +482,8 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, _: LPARAM) -> BOOL {
 fn undo_all() {
     unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
         unsafe {
-            if !GetPropW(hwnd, PCWSTR(PROP_W.as_ptr())).is_invalid() {
+            // O ajudante de administrador só desfaz nas janelas elevadas (as outras são do dock).
+            if !GetPropW(hwnd, PCWSTR(PROP_W.as_ptr())).is_invalid() && (!admin::is_admin() || filter::window_elevated(hwnd)) {
                 (*(lp.0 as *mut Vec<HWND>)).push(hwnd);
             }
         }

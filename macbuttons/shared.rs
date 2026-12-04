@@ -10,6 +10,13 @@
 
 /// Memória compartilhada (sessão do usuário: namespace `Local\`).
 pub const MAP_NAME: &str = "Local\\ArcDockWin.MacButtons.v1\0";
+/// Memória do ajudante de administrador (processos elevados). Criada por um processo
+/// elevado, um programa comum não consegue escrever nela; e mesmo que alguém a crie antes, as
+/// DLLs só carregam DLL da própria pasta (`same_dir`), que no modo administrador é protegida.
+pub const MAP_NAME_ADMIN: &str = "Local\\ArcDockWin.MacButtons.Admin.v1\0";
+/// Marca no nome dos arquivos das cópias do ajudante de administrador
+/// (`macbuttons-loader64-admin-<hash>.dll`): a DLL sabe por ela qual memória ler.
+pub const ADMIN_MARK: &str = "-admin-";
 /// "AMB1".
 pub const MAGIC: u32 = 0x3142_4D41;
 /// Caminhos em UTF-16 com o zero final (MAX_PATH folgado).
@@ -68,6 +75,84 @@ pub const fn wide<const N: usize>(s: &str) -> [u16; N] {
 }
 
 pub const MAP_NAME_W: [u16; MAP_NAME.len()] = wide(MAP_NAME);
+pub const MAP_NAME_ADMIN_W: [u16; MAP_NAME_ADMIN.len()] = wide(MAP_NAME_ADMIN);
+
+/// Até o primeiro zero (ou o fim).
+fn until_nul(p: &[u16]) -> &[u16] {
+    let mut n = 0;
+    while n < p.len() && p[n] != 0 {
+        n += 1;
+    }
+    &p[..n]
+}
+
+fn lower_ascii(c: u16) -> u16 {
+    if c >= b'A' as u16 && c <= b'Z' as u16 { c + 32 } else { c }
+}
+
+/// O nome do arquivo (depois da última `\`) tem a marca do ajudante de administrador?
+pub fn is_admin_path(path: &[u16]) -> bool {
+    let p = until_nul(path);
+    let mut start = 0;
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == b'\\' as u16 || p[i] == b'/' as u16 {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let name = &p[start..];
+    let mark = ADMIN_MARK.as_bytes();
+    if name.len() < mark.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at + mark.len() <= name.len() {
+        let mut k = 0;
+        while k < mark.len() && lower_ascii(name[at + k]) == mark[k] as u16 {
+            k += 1;
+        }
+        if k == mark.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// `other` está direto na mesma pasta que `own` (sem subpasta, sem `..`, sem outra unidade)?
+/// Os dois são caminhos completos; maiúsculas e minúsculas ASCII contam igual.
+pub fn same_dir(own: &[u16], other: &[u16]) -> bool {
+    let (a, b) = (until_nul(own), until_nul(other));
+    let sep = |c: u16| c == b'\\' as u16 || c == b'/' as u16;
+    let mut dir = None;
+    let mut i = 0;
+    while i < a.len() {
+        if sep(a[i]) {
+            dir = Some(i);
+        }
+        i += 1;
+    }
+    let Some(d) = dir else { return false };
+    if b.len() <= d + 1 || !sep(b[d]) {
+        return false;
+    }
+    let mut i = 0;
+    while i < d {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut i = d + 1;
+    while i < b.len() {
+        if sep(b[i]) || b[i] == b':' as u16 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 pub const UNDO_MSG_W: [u16; UNDO_MSG.len()] = wide(UNDO_MSG);
 pub const PROP_W: [u16; PROP.len()] = wide(PROP);
 pub const BAR_CLASS_W: [u16; BAR_CLASS.len()] = wide(BAR_CLASS);

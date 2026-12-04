@@ -286,6 +286,7 @@ unsafe extern "system" {
     pub fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     pub fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     pub fn GetForegroundWindow() -> Hwnd;
+    pub fn WindowFromPoint(pt: POINT) -> Hwnd;
     pub fn IsHungAppWindow(hwnd: Hwnd) -> i32;
     pub fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut RECT, format: u32) -> i32;
     pub fn GetMessageW(msg: *mut MSG, hwnd: Hwnd, min: u32, max: u32) -> i32;
@@ -414,6 +415,7 @@ pub const WM_STYLECHANGED: u32 = 0x007D;
 pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_NCACTIVATE: u32 = 0x0086;
+pub const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 pub const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
 pub const WM_SYSCOMMAND: u32 = 0x0112;
 pub const WM_TIMER: u32 = 0x0113;
@@ -430,9 +432,13 @@ pub const WM_QUIT: u32 = 0x0012;
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;
 pub const SC_CLOSE: usize = 0xF060;
+pub const SC_RESTORE: usize = 0xF120;
 
 pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: usize = 2;
+pub const HTMINBUTTON: isize = 8;
+pub const HTMAXBUTTON: isize = 9;
+pub const HTCLOSE: isize = 20;
 pub const HTTRANSPARENT: isize = -1;
 pub const MA_NOACTIVATE: isize = 3;
 
@@ -479,6 +485,7 @@ pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
 
 pub const GA_ROOT: u32 = 2;
+pub const GA_ROOTOWNER: u32 = 3;
 pub const GW_OWNER: u32 = 4;
 pub const GW_HWNDPREV: u32 = 3;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -490,6 +497,7 @@ pub const TME_LEAVE: u32 = 2;
 pub const IDC_ARROW: usize = 32512;
 
 // DWM e tema
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 pub const DWMWA_CLOAK: u32 = 13;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;

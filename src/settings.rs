@@ -79,6 +79,7 @@ enum Opt {
     Autostart,
     WinKey,
     MacButtons,
+    MacButtonsAdmin,
     AutoUpdate,
 }
 
@@ -292,6 +293,15 @@ fn toggle(o: Opt) {
             config::set_mac_buttons(!config::mac_buttons());
             crate::macbuttons::config_changed();
         }
+        Opt::MacButtonsAdmin => {
+            // Ligar pede o UAC (uma vez); desligado, o ajudante percebe sozinho e desfaz.
+            if config::mac_buttons_admin() {
+                config::set_mac_buttons_admin(false);
+            } else if crate::macbuttons::admin::enable() {
+                config::set_mac_buttons_admin(true);
+                crate::macbuttons::admin::launch();
+            }
+        }
         Opt::AutoUpdate => {
             config::set_auto_update(!config::auto_update());
             if config::auto_update() {
@@ -446,18 +456,29 @@ fn blocks(page: usize) -> Vec<Block> {
             ]
         }
         _ => vec![
-            Block::Card(vec![
-                Row::Toggle(Opt::Autostart, "Iniciar com o Windows", config::autostart()),
-                Row::Toggle(Opt::WinKey, "Tecla Windows abre o lançador", config::win_key_launcher()),
-                Row::ToggleSub(
-                    Opt::MacButtons,
-                    "Botões estilo Mac nas janelas",
-                    "Fechar, minimizar e ampliar à esquerda, como no Mac",
-                    config::mac_buttons(),
-                ),
-                Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
-                Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
-            ]),
+            Block::Card({
+                let mut rows = vec![
+                    Row::Toggle(Opt::Autostart, "Iniciar com o Windows", config::autostart()),
+                    Row::Toggle(Opt::WinKey, "Tecla Windows abre o lançador", config::win_key_launcher()),
+                    Row::ToggleSub(
+                        Opt::MacButtons,
+                        "Botões estilo Mac nas janelas",
+                        "Fechar, minimizar e ampliar à esquerda, como no Mac",
+                        config::mac_buttons(),
+                    ),
+                ];
+                if config::mac_buttons() {
+                    rows.push(Row::ToggleSub(
+                        Opt::MacButtonsAdmin,
+                        "Também nos programas de administrador",
+                        "Pede permissão de administrador uma vez",
+                        config::mac_buttons_admin(),
+                    ));
+                }
+                rows.push(Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()));
+                rows.push(Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins));
+                rows
+            }),
             Block::Label("Sobre"),
             Block::Card(vec![
                 Row::Info("ArcDockWin", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),

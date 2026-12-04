@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumThreadWindows, FindWindowExW, GW_OWNER, GWL_STYLE,
     GetClassNameW, GetPropW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE, WINDOW_EX_STYLE, WM_CLOSE, WM_NCHITTEST,
     WM_NULL, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
 };
@@ -146,6 +146,95 @@ fn barra_numa_janela_propria_fora_da_tela() {
         let hook_path = dlls.hook64.as_os_str().encode_wide_nul();
         assert!(GetModuleHandleW(PCWSTR(hook_path.as_ptr())).is_ok(), "DLL de verdade carregada");
         check_and_undo(hwnd, GetCurrentThreadId());
+
+        let _ = UnhookWindowsHookEx(hook);
+        map.publish(None);
+        let _ = DestroyWindow(hwnd);
+        let _ = DestroyWindow(owner);
+        pump(50);
+    }
+}
+
+/// Janela de barra própria (como Chromium/WinUI): a área cliente ocupa tudo e os botões dela
+/// ficam nos 138 px da direita, nos 32 px de cima (46 px cada: minimizar, ampliar, fechar).
+unsafe extern "system" fn own_bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE if wp.0 != 0 => LRESULT(0),
+            WM_NCHITTEST => {
+                let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                if y >= r.top && y < r.top + 32 && x < r.right && x >= r.right - 138 {
+                    LRESULT(match (r.right - x - 1) / 46 {
+                        0 => 20, // HTCLOSE
+                        1 => 9,  // HTMAXBUTTON
+                        _ => 8,  // HTMINBUTTON
+                    })
+                } else if y >= r.top && y < r.top + 32 {
+                    LRESULT(2) // HTCAPTION
+                } else {
+                    LRESULT(1)
+                }
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[test]
+fn cobre_os_botoes_de_uma_barra_propria() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let dlls = files::prepare().expect("gravar as DLLs");
+        let map = files::SharedMap::create().expect("memória compartilhada");
+        map.publish(Some(&dlls));
+
+        let hinst = GetModuleHandleW(None).expect("módulo").into();
+        let class = w!("ArcDockWin.MacButtons.TesteBarraPropria");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(own_bar_proc), hInstance: hinst, lpszClassName: class, ..Default::default() });
+        let owner = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!("dono"), WS_OVERLAPPED, -32000, -32000, 100, 100, None, None, Some(hinst), None)
+            .expect("dono");
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("Barra própria"),
+            WS_OVERLAPPEDWINDOW,
+            -32000,
+            -32000,
+            640,
+            320,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("janela de teste");
+        // Como os programas de barra própria: a moldura nova vale depois de SWP_FRAMECHANGED.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        let before = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+
+        let loader = LoadLibraryW(PCWSTR(dlls.loader64.as_os_str().encode_wide_nul().as_ptr())).expect("carregadora");
+        let proc = GetProcAddress(loader, PCSTR(LOADER_PROC.as_ptr())).expect("entrada da carregadora");
+        let hook = SetWindowsHookExW(WH_GETMESSAGE, std::mem::transmute(proc), Some(loader.into()), GetCurrentThreadId())
+            .expect("gancho");
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        pump(600);
+
+        assert!(!GetPropW(hwnd, PCWSTR(PROP_W.as_ptr())).is_invalid(), "janela marcada (modo cobrir)");
+        assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32, before, "nada muda no estilo do programa");
+        let bars = bars_of(GetCurrentThreadId(), hwnd);
+        assert_eq!(bars.len(), 1, "uma sobreposta possuída pela janela");
+        // Fora da tela a cor da barra não pode ser lida: a sobreposta espera escondida.
+        assert!(!IsWindowVisible(bars[0]).as_bool(), "sem cor lida, a sobreposta não aparece");
+        assert_eq!(SendMessageW(bars[0], WM_NCHITTEST, Some(WPARAM(0)), Some(lparam(-31990, -31990))).0, 1, "a sobreposta inteira é HTCLIENT");
+
+        let undo = RegisterWindowMessageW(PCWSTR(UNDO_MSG_W.as_ptr()));
+        assert_eq!(SendMessageW(hwnd, undo, None, None).0, 1, "desfazer respondeu");
+        assert!(GetPropW(hwnd, PCWSTR(PROP_W.as_ptr())).is_invalid(), "marca removida");
+        assert!(!IsWindow(Some(bars[0])).as_bool(), "sobreposta destruída");
+        assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32, before, "estilo intacto depois de desfazer");
 
         let _ = UnhookWindowsHookEx(hook);
         map.publish(None);
@@ -291,4 +380,23 @@ impl WideStr for str {
     fn encode_wide_nul_str(&self) -> Vec<u16> {
         self.encode_utf16().chain(Some(0)).collect()
     }
+}
+
+/// O ajudante de administrador depende destas duas conferências para não carregar DLL de fora
+/// da pasta protegida.
+#[test]
+fn caminhos_do_ajudante() {
+    use super::shared::{is_admin_path, same_dir};
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let own = w(r"C:\Program Files\ArcDockWin\macbuttons\macbuttons-loader64-admin-0123.dll");
+    assert!(is_admin_path(&own));
+    assert!(!is_admin_path(&w(r"C:\Users\x\AppData\Local\ArcDockWin\macbuttons\macbuttons-loader64-0123.dll")));
+    assert!(!is_admin_path(&w(r"C:\pasta-admin-\macbuttons-loader64-0123.dll")), "a marca só vale no nome do arquivo");
+    assert!(same_dir(&own, &w(r"c:\program files\arcdockwin\MACBUTTONS\macbuttons-hook64-admin-9.dll")));
+    assert!(!same_dir(&own, &w(r"C:\Program Files\ArcDockWin\macbuttons\sub\x.dll")), "subpasta");
+    assert!(!same_dir(&own, &w(r"C:\Program Files\ArcDockWin\macbuttons\..\x.dll")), "subir de pasta");
+    assert!(same_dir(&own, &w(r"C:\Program Files\ArcDockWin\macbuttons/x.dll")), "barra normal é a mesma pasta");
+    assert!(!same_dir(&own, &w(r"C:\Program Files\ArcDockWin\macbuttons\sub/x.dll")), "subpasta com barra normal");
+    assert!(!same_dir(&own, &w(r"C:\Users\x\macbuttons\x.dll")), "outra pasta");
+    assert!(!same_dir(&own, &w("")), "vazio");
 }

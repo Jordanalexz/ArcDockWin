@@ -18,7 +18,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
-use super::shared::{MAGIC, MAP_NAME_W, PATH_LEN, SIZE, Shared};
+use super::shared::{ADMIN_MARK, MAGIC, MAP_NAME_ADMIN_W, MAP_NAME_W, PATH_LEN, SIZE, Shared};
 
 const LOADER64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/loader64.dll"));
 const HOOK64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macbuttons/hook64.dll"));
@@ -35,7 +35,11 @@ pub struct Dlls {
     pub hook32: PathBuf,
 }
 
+/// No ajudante de administrador, a pasta protegida em `%ProgramFiles%`.
 pub fn dir() -> PathBuf {
+    if super::admin::is_admin() {
+        return super::admin::dll_dir();
+    }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     base.join("ArcDockWin").join("macbuttons")
 }
@@ -46,7 +50,9 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 fn write_copy(dir: &Path, prefix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let path = dir.join(format!("{prefix}-{:016x}.dll", hash(bytes)));
+    // As cópias do ajudante levam a marca no nome: é por ela que as DLLs sabem qual memória ler.
+    let mark = if super::admin::is_admin() { ADMIN_MARK.trim_end_matches('-') } else { "" };
+    let path = dir.join(format!("{prefix}{mark}-{:016x}.dll", hash(bytes)));
     if std::fs::read(&path).is_ok_and(|old| old == bytes) {
         return Ok(path);
     }
@@ -86,7 +92,8 @@ pub struct SharedMap {
 impl SharedMap {
     pub fn create() -> Option<SharedMap> {
         unsafe {
-            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, SIZE, PCWSTR(MAP_NAME_W.as_ptr())).ok()?;
+            let name = if super::admin::is_admin() { MAP_NAME_ADMIN_W.as_ptr() } else { MAP_NAME_W.as_ptr() };
+            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, SIZE, PCWSTR(name)).ok()?;
             let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, SIZE as usize).Value as *mut Shared;
             if view.is_null() {
                 let _ = CloseHandle(handle);

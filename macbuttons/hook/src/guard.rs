@@ -1,4 +1,4 @@
-//! Recusa de carga no `DLL_PROCESS_ATTACH`: jogos, lançadores, anti-cheat e Chromium.
+//! Recusa de carga no `DLL_PROCESS_ATTACH`: jogos, lançadores e anti-cheat.
 //!
 //! O dock já filtra antes de injetar (inclusive os arquivos ao lado do .exe); aqui vai a
 //! segunda camada, que só olha o que está na memória (caminho do .exe e módulos já
@@ -27,7 +27,7 @@ const GAME_DIRS: &[&str] = &[
 /// O OBS pode vir pela Steam e é um programa comum.
 const ALLOWED_EXES: &[&str] = &["obs64.exe", "obs32.exe"];
 
-/// Módulos de jogo/anti-cheat/overlay e de Chromium (fora desta versão).
+/// Módulos de jogo, anti-cheat e overlay de jogo.
 const MODULES: &[&str] = &[
     "gameoverlayrenderer64.dll",
     "gameoverlayrenderer.dll",
@@ -43,11 +43,6 @@ const MODULES: &[&str] = &[
     "galaxy64.dll",
     "galaxy.dll",
     "discord_game_sdk.dll",
-    "chrome.dll",
-    "msedge.dll",
-    "libcef.dll",
-    "opera_browser.dll",
-    "vivaldi.dll",
 ];
 
 /// `exe`: caminho completo do .exe do processo.

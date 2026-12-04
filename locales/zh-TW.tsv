@@ -213,3 +213,5 @@ Fechar, minimizar e ampliar à esquerda, como no Mac	關閉、最小化與縮放
 # Programas que não recebem os botões estilo Mac do ArcDockWin.	# 不套用 ArcDockWin Mac 風格按鈕的程式。
 # Um por linha: o nome do .exe (ex.: notepad.exe) ou um trecho do caminho (ex.: \jogos\).	# 每行一個：.exe 名稱（例如 notepad.exe）或路徑片段（例如 \games\）。
 # Linhas começando com # são ignoradas. Vale para programas abertos depois de salvar.	# 以 # 開頭的行會被忽略。儲存後開啟的程式才會套用。
+Também nos programas de administrador	也套用到系統管理員程式
+Pede permissão de administrador uma vez	只會要求一次系統管理員權限

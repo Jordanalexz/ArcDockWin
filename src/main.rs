@@ -1700,7 +1700,7 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 use windows::Win32::Foundation::HINSTANCE;
 
 fn main() -> windows::core::Result<()> {
-    if guard::run_if_requested() || wallpaper::preview_if_requested() {
+    if macbuttons::admin::run_if_requested() || guard::run_if_requested() || wallpaper::preview_if_requested() {
         return Ok(());
     }
     i18n::initialize();

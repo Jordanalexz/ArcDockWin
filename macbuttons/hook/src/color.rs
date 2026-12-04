@@ -77,6 +77,10 @@ pub unsafe fn apply(st: *mut WinState, c: u32) {
         let hwnd = (*st).hwnd;
         (*st).color = c;
         (*st).dirty = true;
+        // Modo cobrir: a barra é do programa; nada do DWM muda.
+        if (*st).patch {
+            return;
+        }
         win::set_dword(hwnd, DWMWA_CAPTION_COLOR, colorref(c));
         if !(*st).fullscreen {
             win::set_dword(hwnd, DWMWA_BORDER_COLOR, colorref(darken(c)));
@@ -189,7 +193,7 @@ unsafe fn save(c: u32) {
 pub unsafe fn settings_arrived(st: *mut WinState) {
     unsafe {
         (*st).settings = version();
-        if (*st).dead || (*st).tool || (*st).color_read {
+        if (*st).dead || (*st).tool || (*st).color_read || (*st).patch {
             return;
         }
         let c = initial(false);
@@ -266,6 +270,20 @@ pub unsafe fn read(st: *mut WinState) {
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return;
         }
+        if (*st).patch {
+            // Primeira leitura na hora; depois, no máximo 4 por segundo (cópia da tela).
+            if (*st).color_read && now().wrapping_sub((*st).last_screen) < SCREEN_EVERY_MS {
+                return;
+            }
+            (*st).last_screen = now();
+            let Some(c) = sample_patch(st) else { return };
+            (*st).color_read = true;
+            if c != (*st).color {
+                apply(st, c);
+                win::sync(st);
+            }
+            return;
+        }
         let mut c = sample(st, false);
         if c.is_none() && GetForegroundWindow() == hwnd && now().wrapping_sub((*st).last_screen) >= SCREEN_EVERY_MS {
             (*st).last_screen = now();
@@ -323,6 +341,34 @@ unsafe fn sample(st: *mut WinState, screen: bool) -> Option<u32> {
             return None;
         }
         mode((*st).sample.pixels(), w, from, to)
+    }
+}
+
+/// Modo cobrir: a cor dos botões do programa, debaixo da sobreposta (a cópia da tela sem
+/// `CAPTUREBLT` não inclui janelas em camadas), numa faixa de 4 px perto do topo, longe dos
+/// símbolos. Só se o pedaço estiver à vista: nada de outra janela por cima.
+unsafe fn sample_patch(st: *mut WinState) -> Option<u32> {
+    unsafe {
+        let r = (*st).rect;
+        let w = r.width();
+        if w < 16 || r.height() < 10 {
+            return None;
+        }
+        let under = WindowFromPoint(POINT { x: r.left + w / 2, y: r.top + 3 });
+        if under.is_null() || GetAncestor(under, GA_ROOTOWNER) != (*st).hwnd || !(*st).sample.ensure(w, 4) {
+            return None;
+        }
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let ok = BitBlt((*st).sample.dc, 0, 0, w, 4, dc, r.left, r.top + 2, SRCCOPY);
+        ReleaseDC(null_mut(), dc);
+        GdiFlush();
+        if ok == 0 {
+            return None;
+        }
+        mode((*st).sample.pixels(), w, 0, w)
     }
 }
 

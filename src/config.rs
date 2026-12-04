@@ -499,6 +499,16 @@ pub fn set_mac_buttons(on: bool) {
     set_flag("mac_buttons", on);
 }
 
+/// Botões estilo Mac também nos programas abertos como administrador (pelo ajudante
+/// elevado, instalado com UAC ao ligar). Desligado por padrão.
+pub fn mac_buttons_admin() -> bool {
+    get("mac_buttons_admin").is_some_and(|v| v == "1")
+}
+
+pub fn set_mac_buttons_admin(on: bool) {
+    set_flag("mac_buttons_admin", on);
+}
+
 /// Opção de segurança para testes, sem interface: `mac_buttons_only=notepad.exe,mspaint.exe`.
 /// Não vazia, só esses .exe recebem a DLL. Em minúsculas.
 pub fn mac_buttons_only() -> Vec<String> {

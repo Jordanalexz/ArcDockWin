@@ -42,6 +42,17 @@ impl Layout {
 
 pub struct WinState {
     pub hwnd: Hwnd,
+    /// Modo "cobrir os botões" (`patch.rs`): o programa desenha a própria barra e nada nele
+    /// é mudado; a sobreposta só cobre os botões dele.
+    pub patch: bool,
+    /// Modo cobrir: posição dos botões em relação ao retângulo visível da janela (`left` e
+    /// `right` contados da borda direita, `top` e `bottom` do topo).
+    pub poff: RECT,
+    /// Modo cobrir: retângulo visível na última sondagem (outro tamanho = sondar de novo).
+    pub probed: RECT,
+    /// Modo cobrir: a última sondagem não achou os botões (a sobreposta fica escondida).
+    pub missing: bool,
+    pub probe_pending: bool,
     /// Janela sobreposta (nula depois de destruída).
     pub bar: Hwnd,
     pub orig_style: u32,
@@ -91,6 +102,17 @@ pub struct WinState {
 impl WinState {
     pub fn layout(&self) -> &'static Layout {
         if self.tool { &TOOL } else { &NORMAL }
+    }
+    /// Centro do círculo `i` (0 fechar, 1 minimizar, 2 ampliar) em px, a partir da esquerda
+    /// da sobreposta. No modo cobrir, os três ficam centralizados sobre os botões do programa.
+    pub fn circle_x(&self, i: usize) -> f32 {
+        let l = self.layout();
+        if self.patch {
+            let span = 2.0 * l.step * self.scale;
+            (self.rect.width() as f32 - span) / 2.0 + l.step * self.scale * i as f32
+        } else {
+            (l.first + l.step * i as f32) * self.scale
+        }
     }
     pub fn can_minimize(&self) -> bool {
         self.orig_style & WS_MINIMIZEBOX != 0
@@ -191,18 +213,13 @@ pub unsafe fn try_treat(hwnd: Hwnd, showing: bool) {
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if style & WS_CHILD != 0 || style & WS_CAPTION != WS_CAPTION || ex & WS_EX_NOACTIVATE != 0 {
+        if style & WS_CHILD != 0 || ex & WS_EX_NOACTIVATE != 0 {
             return;
         }
         let mut class = [0u16; 64];
         let n = class_name(hwnd, &mut class);
         let class = class.get(..n).unwrap_or(&[]);
-        if crate::same_text(class, &BAR_CLASS_W)
-            || crate::starts_with(class, "Chrome_WidgetWin")
-            || crate::starts_with(class, "#32768")
-            || crate::starts_with(class, "Ghost")
-            || crate::starts_with(class, "ConsoleWindowClass")
-        {
+        if crate::same_text(class, &BAR_CLASS_W) || crate::starts_with(class, "#32768") || crate::starts_with(class, "Ghost") {
             return;
         }
         // Ferramenta só com barra completa e (dono ou menu do sistema): plug-ins de áudio
@@ -211,70 +228,182 @@ pub unsafe fn try_treat(hwnd: Hwnd, showing: bool) {
         if tool && GetWindow(hwnd, GW_OWNER).is_null() && style & WS_SYSMENU == 0 {
             return;
         }
-        let Some(r) = strip(hwnd) else { return };
+        // Chromium nunca tem a barra nativa trocada: no máximo os botões cobertos.
+        let chromium = crate::starts_with(class, "Chrome_WidgetWin");
         let s = scale_of(hwnd);
-        let h = r.height() as f32;
-        if h < 20.0 * s || h > 90.0 * s {
-            return;
-        }
-        // Tratada por uma versão anterior da DLL: pede para ela desfazer e assume.
-        if !mark.is_null() {
-            let undo = crate::scan::undo_msg();
-            for _ in 0..4 {
-                SendMessageW(hwnd, undo, 0, 0);
-                if GetPropW(hwnd, PROP_W.as_ptr()).is_null() {
-                    break;
-                }
-            }
-            if !GetPropW(hwnd, PROP_W.as_ptr()).is_null() {
+        let native = !chromium
+            && style & WS_CAPTION == WS_CAPTION
+            && strip(hwnd).is_some_and(|r| r.height() as f32 >= 20.0 * s && r.height() as f32 <= 90.0 * s);
+        if native {
+            if !take_over(hwnd, mark) {
                 return;
             }
+            let gpu = ex & WS_EX_NOREDIRECTIONBITMAP != 0 || crate::starts_with(class, "gdkWindow");
+            let mozilla = crate::starts_with(class, "Mozilla");
+            treat(hwnd, style, tool, gpu, mozilla);
+            return;
         }
-        let gpu = ex & WS_EX_NOREDIRECTIONBITMAP != 0 || crate::starts_with(class, "gdkWindow");
-        let mozilla = crate::starts_with(class, "Mozilla");
-        treat(hwnd, style, tool, gpu, mozilla);
+        // Barra própria: só visível (a posição dos botões precisa estar valendo).
+        if showing || tool || !crate::patch::has_buttons(hwnd) {
+            return;
+        }
+        let Some(found) = crate::patch::probe(hwnd) else { return };
+        if take_over(hwnd, mark) {
+            treat_patch(hwnd, &found);
+        }
+    }
+}
+
+/// Tratada por uma versão anterior da DLL: pede para ela desfazer e assume (`false` se não
+/// largou).
+unsafe fn take_over(hwnd: Hwnd, mark: Handle) -> bool {
+    unsafe {
+        if mark.is_null() {
+            return true;
+        }
+        let undo = crate::scan::undo_msg();
+        for _ in 0..4 {
+            SendMessageW(hwnd, undo, 0, 0);
+            if GetPropW(hwnd, PROP_W.as_ptr()).is_null() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn new_state(hwnd: Hwnd, style: u32, tool: bool, gpu: bool) -> WinState {
+    WinState {
+        hwnd,
+        patch: false,
+        poff: RECT::default(),
+        probed: RECT::default(),
+        missing: false,
+        probe_pending: false,
+        bar: null_mut(),
+        orig_style: style,
+        dropshadow: false,
+        orig_dark: 0,
+        tool,
+        gpu,
+        color: 0,
+        last_read: u32::MAX,
+        color_read: false,
+        settings: crate::color::version(),
+        active: unsafe { GetForegroundWindow() } == hwnd,
+        hover: false,
+        tracking: false,
+        pressed: -1,
+        fullscreen: false,
+        shown: false,
+        painted: false,
+        dirty: true,
+        rect: RECT::default(),
+        scale: unsafe { scale_of(hwnd) },
+        title: Vec::new(),
+        fast_until: 0,
+        freeze_until: 0,
+        last_screen: 0,
+        timer_ms: 0,
+        restyles: 0,
+        syncing: false,
+        ordering: false,
+        depth: 0,
+        dead: false,
+        surface: Surface::new(),
+        text: Surface::new(),
+        sample: Surface::new(),
+        font: Font::new(),
+    }
+}
+
+/// Guarda a posição dos botões achados em relação ao retângulo visível `v`.
+unsafe fn set_found(st: *mut WinState, f: &crate::patch::Found, v: RECT) {
+    unsafe {
+        let r = f.rect;
+        (*st).poff = RECT { left: v.right - r.left, top: r.top - v.top, right: v.right - r.right, bottom: r.bottom - v.top };
+        (*st).probed = v;
+        (*st).missing = false;
+        let mut bits = 0;
+        if f.min {
+            bits |= WS_MINIMIZEBOX;
+        }
+        if f.max {
+            bits |= WS_MAXIMIZEBOX;
+        }
+        (*st).orig_style = ((*st).orig_style & !MASK) | bits;
+        (*st).dirty = true;
+    }
+}
+
+/// Modo cobrir: nada muda na janela do programa; só a subclasse (para acompanhar posição,
+/// ativação e fim) e a sobreposta.
+unsafe fn treat_patch(hwnd: Hwnd, found: &crate::patch::Found) {
+    unsafe {
+        let Some(v) = crate::patch::visible(hwnd) else { return };
+        let mut state = new_state(hwnd, 0, false, false);
+        state.patch = true;
+        let st = Box::into_raw(Box::new(state));
+        set_found(st, found, v);
+        if SetWindowSubclass(hwnd, subclass_proc, SUBCLASS_ID, st as usize) == 0 {
+            drop(Box::from_raw(st));
+            return;
+        }
+        SetPropW(hwnd, PROP_W.as_ptr(), crate::module());
+        crate::bar::create(st);
+        sync(st);
+    }
+}
+
+/// Modo cobrir: sonda de novo (agendada depois de mudar de tamanho).
+pub unsafe fn reprobe(st: *mut WinState) {
+    unsafe {
+        (*st).probe_pending = false;
+        if (*st).dead {
+            return;
+        }
+        let hwnd = (*st).hwnd;
+        let v = crate::patch::visible(hwnd);
+        match (crate::patch::probe(hwnd), v) {
+            (Some(f), Some(v)) => set_found(st, &f, v),
+            (_, v) => {
+                (*st).missing = true;
+                if let Some(v) = v {
+                    (*st).probed = v;
+                }
+            }
+        }
+        sync(st);
+    }
+}
+
+unsafe fn schedule_probe(st: *mut WinState) {
+    unsafe {
+        if !(*st).probe_pending && !(*st).bar.is_null() {
+            (*st).probe_pending = SetTimer((*st).bar, crate::bar::PROBE_TIMER, 150, core::ptr::null()) != 0;
+        }
+    }
+}
+
+/// Modo cobrir: onde a sobreposta fica agora (presa à borda direita até a próxima sondagem).
+unsafe fn patch_rect(st: *mut WinState) -> Option<RECT> {
+    unsafe {
+        let v = crate::patch::visible((*st).hwnd)?;
+        let p = (*st).probed;
+        if v.width() != p.width() || v.height() != p.height() {
+            schedule_probe(st);
+        }
+        if (*st).missing {
+            return None;
+        }
+        let o = (*st).poff;
+        Some(RECT { left: v.right - o.left, top: v.top + o.top, right: v.right - o.right, bottom: v.top + o.bottom })
     }
 }
 
 unsafe fn treat(hwnd: Hwnd, style: u32, tool: bool, gpu: bool, mozilla: bool) {
     unsafe {
-        let st = Box::into_raw(Box::new(WinState {
-            hwnd,
-            bar: null_mut(),
-            orig_style: style,
-            dropshadow: false,
-            orig_dark: 0,
-            tool,
-            gpu,
-            color: 0,
-            last_read: u32::MAX,
-            color_read: false,
-            settings: crate::color::version(),
-            active: GetForegroundWindow() == hwnd,
-            hover: false,
-            tracking: false,
-            pressed: -1,
-            fullscreen: false,
-            shown: false,
-            painted: false,
-            dirty: true,
-            rect: RECT::default(),
-            scale: scale_of(hwnd),
-            title: Vec::new(),
-            fast_until: 0,
-            freeze_until: 0,
-            last_screen: 0,
-            timer_ms: 0,
-            restyles: 0,
-            syncing: false,
-            ordering: false,
-            depth: 0,
-            dead: false,
-            surface: Surface::new(),
-            text: Surface::new(),
-            sample: Surface::new(),
-            font: Font::new(),
-        }));
+        let st = Box::into_raw(Box::new(new_state(hwnd, style, tool, gpu)));
         // A marca antes de qualquer mudança: as mensagens que elas geram não tratam de novo.
         if SetWindowSubclass(hwnd, subclass_proc, SUBCLASS_ID, st as usize) == 0 {
             drop(Box::from_raw(st));
@@ -361,19 +490,42 @@ unsafe fn sync_now(st: *mut WinState) {
     unsafe {
         let hwnd = (*st).hwnd;
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && style & WS_CAPTION == WS_CAPTION;
+        let patch = (*st).patch;
+        let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && (patch || style & WS_CAPTION == WS_CAPTION);
         let fs = visible && fullscreen(hwnd);
-        if fs != (*st).fullscreen {
+        if fs != (*st).fullscreen && patch {
+            (*st).fullscreen = fs;
+            (*st).dirty = true;
+        } else if fs != (*st).fullscreen {
             (*st).fullscreen = fs;
             set_dword(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, if fs { DWMWCP_DONOTROUND } else { DWMWCP_ROUND });
             let border = if fs { DWMWA_COLOR_NONE } else { crate::color::colorref(crate::color::darken((*st).color)) };
             set_dword(hwnd, DWMWA_BORDER_COLOR, border);
         }
-        let rect = if visible && !fs { strip(hwnd) } else { None };
+        let rect = if !visible || fs {
+            None
+        } else if patch {
+            patch_rect(st)
+        } else {
+            strip(hwnd)
+        };
         let Some(r) = rect else {
             hide(st);
             return;
         };
+        // Modo cobrir: só aparece depois de ler a cor da barra (senão cobriria os botões do
+        // programa com uma cor errada).
+        if patch && !(*st).color_read {
+            (*st).rect = r;
+            crate::color::read(st);
+            if !(*st).color_read {
+                if (*st).timer_ms == 0 {
+                    crate::color::start_fast(st);
+                }
+                hide(st);
+                return;
+            }
+        }
         let s = scale_of(hwnd);
         if s != (*st).scale {
             (*st).scale = s;
@@ -513,11 +665,13 @@ unsafe fn handle(st: *mut WinState, hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
             undo(st);
             return 1;
         }
+        if msg == WM_NCDESTROY {
+            destroyed(st);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        let native = !(*st).patch;
         match msg {
-            WM_NCDESTROY => {
-                destroyed(st);
-                return DefSubclassProc(hwnd, msg, wp, lp);
-            }
+            _ if !native => {}
             // Sem `WS_MAXIMIZEBOX` o Windows não amplia sozinho no duplo clique na barra.
             WM_NCLBUTTONDBLCLK if wp == HTCAPTION && (*st).can_zoom() => {
                 toggle_zoom(hwnd);
@@ -578,9 +732,9 @@ unsafe fn handle(st: *mut WinState, hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
                 (*st).painted = true;
                 crate::color::read(st);
             }
-            WM_GETMINMAXINFO => fix_minmax(hwnd, lp),
+            WM_GETMINMAXINFO if native => fix_minmax(hwnd, lp),
             // O programa devolveu os botões nativos: guarda o que ele quer e tira de novo.
-            WM_STYLECHANGED if wp as i32 == GWL_STYLE && lp != 0 => {
+            WM_STYLECHANGED if native && wp as i32 == GWL_STYLE && lp != 0 => {
                 let new = (*(lp as *const STYLESTRUCT)).styleNew;
                 if new & MASK != 0 && (*st).restyles < MAX_RESTYLES {
                     (*st).restyles += 1;
@@ -620,6 +774,11 @@ pub unsafe fn undo(st: *mut WinState) {
         if !bar.is_null() {
             DestroyWindow(bar);
             (*st).bar = null_mut();
+        }
+        if (*st).patch {
+            RemovePropW(hwnd, PROP_W.as_ptr());
+            RemoveWindowSubclass(hwnd, subclass_proc, SUBCLASS_ID);
+            return;
         }
         if (*st).dropshadow {
             let cs = GetClassLongW(hwnd, GCL_STYLE);

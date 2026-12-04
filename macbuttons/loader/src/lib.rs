@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 #[path = "../../shared.rs"]
 mod shared;
 
-use shared::{HOOK_ENTRY, MAGIC, MAP_NAME_W, PATH_LEN, SIZE, Shared};
+use shared::{HOOK_ENTRY, MAGIC, MAP_NAME_ADMIN_W, MAP_NAME_W, PATH_LEN, SIZE, Shared};
 
 type Handle = *mut c_void;
 
@@ -36,6 +36,7 @@ unsafe extern "system" {
     fn ReleaseSRWLockExclusive(lock: *mut usize);
     fn DisableThreadLibraryCalls(module: Handle) -> i32;
     fn GetTickCount() -> u32;
+    fn GetModuleFileNameW(module: Handle, buf: *mut u16, len: u32) -> u32;
 }
 
 #[link(name = "user32")]
@@ -65,6 +66,16 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 /// Entrada da DLL de verdade (0 = nenhuma ou ela recusou carregar).
 static ENTRY: AtomicUsize = AtomicUsize::new(0);
 
+/// Caminho desta carregadora (escrito só no `DllMain`).
+struct OwnPath(UnsafeCell<[u16; PATH_LEN]>);
+// SAFETY: escrito uma vez no DLL_PROCESS_ATTACH, antes de qualquer chamada do gancho.
+unsafe impl Sync for OwnPath {}
+static OWN: OwnPath = OwnPath(UnsafeCell::new([0; PATH_LEN]));
+
+fn own() -> &'static [u16; PATH_LEN] {
+    unsafe { &*OWN.0.get() }
+}
+
 struct Guard;
 
 impl Guard {
@@ -89,7 +100,11 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 unsafe extern "system" fn _DllMainCRTStartup(module: Handle, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == 1 {
-        unsafe { DisableThreadLibraryCalls(module) };
+        unsafe {
+            DisableThreadLibraryCalls(module);
+            let buf = &mut *OWN.0.get();
+            GetModuleFileNameW(module, buf.as_mut_ptr(), (PATH_LEN - 1) as u32);
+        }
     }
     1
 }
@@ -127,7 +142,9 @@ unsafe fn view() -> *const Shared {
         return v;
     }
     unsafe {
-        let map = OpenFileMappingW(FILE_MAP_READ, 0, MAP_NAME_W.as_ptr());
+        // Cópia do ajudante de administrador (nome com a marca): a memória dele.
+        let name = if shared::is_admin_path(own()) { MAP_NAME_ADMIN_W.as_ptr() } else { MAP_NAME_W.as_ptr() };
+        let map = OpenFileMappingW(FILE_MAP_READ, 0, name);
         let p = if map.is_null() { null_mut() } else { MapViewOfFile(map, FILE_MAP_READ, 0, 0, SIZE as usize) };
         if p.is_null() {
             if !map.is_null() {
@@ -190,7 +207,10 @@ unsafe fn refresh() {
             return;
         }
         let mut f = 0usize;
-        if *dst != 0 {
+        // Só a DLL que está na mesma pasta desta carregadora: a memória compartilhada não
+        // consegue mandar carregar nada de fora (no modo administrador, a pasta é protegida).
+        let path = core::slice::from_raw_parts(dst as *const u16, PATH_LEN);
+        if *dst != 0 && shared::same_dir(own(), path) {
             let module =
                 LoadLibraryExW(dst, null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
             if !module.is_null() {

@@ -275,13 +275,19 @@ fn draw(st: &mut WinState) {
     let colored = st.active || st.hover;
     let layout = st.layout();
     let avail = [true, st.can_minimize(), st.can_zoom()];
-    let (gpu, color, hover) = (st.gpu, st.color, st.hover);
+    let (gpu, color, hover, patch) = (st.gpu, st.color, st.hover, st.patch);
+    let square = st.fullscreen || unsafe { IsZoomed(st.hwnd) } != 0;
+    let xs = [st.circle_x(0), st.circle_x(1), st.circle_x(2)];
     let px = st.surface.pixels();
     px.fill(0);
 
     // Janelas pela GPU/GTK: o que a moldura pinta com GDI não aparece; o fundo vem daqui,
     // com os cantos de cima arredondados como os do DWM.
-    if gpu {
+    if patch {
+        // Modo cobrir: fundo opaco por cima dos botões do programa; o canto de cima à direita
+        // acompanha o arredondado da janela (8 px no Windows 11), menos maximizada.
+        fill_corner(px, w, h, rgb(color), if square { 0.0 } else { 8.0 * s });
+    } else if gpu {
         fill_background(px, w, h, rgb(color), 7.0 * s);
     } else {
         // Zona dos botões com alfa mínimo (invisível): pixel de alfa 0 não recebe o mouse, e
@@ -299,14 +305,34 @@ fn draw(st: &mut WinState) {
     let cy = h as f32 / 2.0;
     let radius = layout.radius * s;
     for i in 0..3 {
-        let cx = (layout.first + layout.step * i as f32) * s;
+        let cx = xs[i];
         let on = colored && avail[i];
         let (fill, alpha) = if on { (fills[i], 1.0) } else { grey };
         let symbol = hover && avail[i];
         circle(px, w, h, cx, cy, radius, s, fill, alpha, on, if symbol { i as i32 } else { -1 });
     }
 
-    title(st, dark);
+    if !patch {
+        title(st, dark);
+    }
+}
+
+/// Fundo opaco com só o canto de cima à direita arredondado (`radius` 0 = reto).
+fn fill_corner(px: &mut [u32], w: i32, h: i32, color: (f32, f32, f32), radius: f32) {
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut cov = 1.0;
+            let cx = w as f32 - radius;
+            if radius > 0.0 && fy < radius && fx > cx {
+                let (dx, dy) = (fx - cx, fy - radius);
+                cov = clamp01(radius - sqrt(dx * dx + dy * dy) + 0.5);
+            }
+            if let Some(p) = px.get_mut((y * w + x) as usize) {
+                over(p, color, cov);
+            }
+        }
+    }
 }
 
 fn fill_background(px: &mut [u32], w: i32, h: i32, color: (f32, f32, f32), radius: f32) {
