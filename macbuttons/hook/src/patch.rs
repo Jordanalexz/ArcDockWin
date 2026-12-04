@@ -26,10 +26,42 @@ fn is_button(code: isize) -> bool {
     code == HTMINBUTTON || code == HTMAXBUTTON || code == HTCLOSE
 }
 
-/// Pergunta à janela o que há no ponto da tela (a janela é da nossa thread: chamada direta).
+/// Pergunta a uma janela o que há no ponto da tela. Pode ser filha de outra thread do mesmo
+/// programa, então vai com prazo curto.
 unsafe fn hit(hwnd: Hwnd, x: i32, y: i32) -> isize {
     let lp = (((y as u32) & 0xFFFF) << 16 | ((x as u32) & 0xFFFF)) as isize;
-    unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, lp) }
+    let mut res = 0usize;
+    match unsafe { SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, lp, SMTO_ABORTIFHUNG, 50, &mut res) } {
+        0 => 0,
+        _ => res as isize,
+    }
+}
+
+/// Quem responde pelos botões no ponto: a própria janela ou uma filha visível por cima dela
+/// (o Teams novo põe os botões numa filha transparente própria, e a janela de cima diz só
+/// "área do programa").
+unsafe fn source(hwnd: Hwnd, x: i32, y: i32) -> Option<Hwnd> {
+    unsafe {
+        if is_button(hit(hwnd, x, y)) {
+            return Some(hwnd);
+        }
+        let mut child = GetWindow(hwnd, GW_CHILD);
+        let mut n = 0;
+        while !child.is_null() && n < 16 {
+            let mut r = RECT::default();
+            if IsWindowVisible(child) != 0
+                && GetWindowRect(child, &mut r) != 0
+                && (r.left..r.right).contains(&x)
+                && (r.top..r.bottom).contains(&y)
+                && is_button(hit(child, x, y))
+            {
+                return Some(child);
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+            n += 1;
+        }
+        None
+    }
 }
 
 /// Retângulo visível da janela (sem as bordas invisíveis de redimensionar); maximizada,
@@ -58,7 +90,7 @@ pub unsafe fn has_buttons(hwnd: Hwnd) -> bool {
     unsafe {
         let Some(v) = visible(hwnd) else { return false };
         let s = crate::win::scale_of(hwnd);
-        is_button(hit(hwnd, v.right - (12.0 * s) as i32, v.top + (8.0 * s) as i32))
+        source(hwnd, v.right - (12.0 * s) as i32, v.top + (8.0 * s) as i32).is_some()
     }
 }
 
@@ -70,6 +102,7 @@ pub unsafe fn probe(hwnd: Hwnd) -> Option<Found> {
         let s = crate::win::scale_of(hwnd);
         let step = (s as i32).max(1);
         let y = v.top + (8.0 * s) as i32;
+        let hwnd = source(hwnd, v.right - (12.0 * s) as i32, y)?;
         // O primeiro botão tem de estar colado à direita (no máximo 24 pt da borda).
         let first_limit = v.right - (24.0 * s) as i32;
         let mut x = v.right - 1;

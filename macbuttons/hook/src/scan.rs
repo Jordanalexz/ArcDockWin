@@ -14,7 +14,7 @@ use core::ptr::{null_mut, read_volatile};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::ffi::*;
-use crate::shared::{MAGIC, MAP_NAME_ADMIN_W, MAP_NAME_W, PATH_LEN, SIZE, Shared, UNDO_MSG_W};
+use crate::shared::{HIT_MSG_W, MAGIC, MAP_NAME_ADMIN_W, MAP_NAME_W, PATH_LEN, SIZE, Shared, UNDO_MSG_W};
 
 const SCAN_MS: u32 = 400;
 
@@ -22,6 +22,7 @@ static TLS_TICK: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
 static TLS_HOOK: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
 static PINNED: AtomicBool = AtomicBool::new(false);
 static UNDO_MSG: AtomicU32 = AtomicU32::new(0);
+static HIT_MSG: AtomicU32 = AtomicU32::new(0);
 
 static VIEW: AtomicPtr<Shared> = AtomicPtr::new(null_mut());
 static NEXT_TRY: AtomicU32 = AtomicU32::new(0);
@@ -51,6 +52,17 @@ pub fn undo_msg() -> u32 {
     }
     let m = unsafe { RegisterWindowMessageW(UNDO_MSG_W.as_ptr()) };
     UNDO_MSG.store(m, Ordering::Relaxed);
+    m
+}
+
+/// Mensagem registrada de "qual círculo há aqui?".
+pub fn hit_msg() -> u32 {
+    let m = HIT_MSG.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    let m = unsafe { RegisterWindowMessageW(HIT_MSG_W.as_ptr()) };
+    HIT_MSG.store(m, Ordering::Relaxed);
     m
 }
 

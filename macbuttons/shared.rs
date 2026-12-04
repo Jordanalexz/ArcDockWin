@@ -48,6 +48,10 @@ pub const HOOK_ENTRY: &[u8] = b"MacButtonsOnMessage\0";
 
 /// Mensagem registrada que desfaz tudo numa janela tratada (devolve 1).
 pub const UNDO_MSG: &str = "ArcDockWin.MacButtons.Undo\0";
+/// Mensagem registrada que pergunta à sobreposta qual círculo há no ponto da tela (`lparam`
+/// como no `WM_NCHITTEST`). Devolve 0 (nenhum), 1 (fechar), 2 (minimizar) ou 3 (ampliar). O
+/// dock usa para fotografar a janela antes de minimizar pela bolinha amarela.
+pub const HIT_MSG: &str = "ArcDockWin.MacButtons.Hit\0";
 /// Propriedade que marca uma janela tratada (o valor é o módulo da DLL que a tratou).
 pub const PROP: &str = "ArcDockWin.MacButtons\0";
 /// Classe da janela sobreposta com os botões.
@@ -155,5 +159,6 @@ pub fn same_dir(own: &[u16], other: &[u16]) -> bool {
 }
 pub const UNDO_MSG_W: [u16; UNDO_MSG.len()] = wide(UNDO_MSG);
 pub const PROP_W: [u16; PROP.len()] = wide(PROP);
+pub const HIT_MSG_W: [u16; HIT_MSG.len()] = wide(HIT_MSG);
 pub const BAR_CLASS_W: [u16; BAR_CLASS.len()] = wide(BAR_CLASS);
 pub const HOST_CLASS_W: [u16; HOST_CLASS.len()] = wide(HOST_CLASS);

@@ -124,6 +124,10 @@ unsafe extern "system" fn bar_proc(bar: Hwnd, msg: u32, wp: usize, lp: isize) ->
         if st.is_null() {
             return DefWindowProcW(bar, msg, wp, lp);
         }
+        if msg == crate::scan::hit_msg() {
+            let (x, y) = lparam_xy(lp);
+            return (hit(&*st, x - (*st).rect.left, y - (*st).rect.top) + 1) as isize;
+        }
         match msg {
             WM_NCHITTEST => {
                 // Modo cobrir: a sobreposta inteira é nossa (embaixo estão os botões do programa).

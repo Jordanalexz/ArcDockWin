@@ -29,7 +29,7 @@ mod filter;
 mod host;
 
 #[path = "../../macbuttons/shared.rs"]
-mod shared;
+pub(crate) mod shared;
 
 #[cfg(test)]
 mod tests;
@@ -57,7 +57,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT,
     GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetPropW, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW,
+    GW_CHILD, GW_HWNDNEXT, GetWindow, GetWindowRect, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW,
     PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -418,7 +418,8 @@ unsafe fn candidate(hwnd: HWND, style: u32, ex: u32, creating: bool) -> bool {
 }
 
 /// Barra própria: a janela diz que há um botão dela (minimizar, ampliar ou fechar) perto do
-/// canto de cima à direita? (O Windows 11 exige isso para o menu de encaixe.)
+/// canto de cima à direita? (O Windows 11 exige isso para o menu de encaixe.) Se ela mesma
+/// não diz, pergunta às filhas visíveis naquele ponto: o Teams novo põe os botões numa filha.
 unsafe fn own_buttons(hwnd: HWND, wr: RECT) -> bool {
     const HT_BUTTONS: [usize; 3] = [8, 9, 20]; // HTMINBUTTON, HTMAXBUTTON, HTCLOSE
     unsafe {
@@ -427,9 +428,29 @@ unsafe fn own_buttons(hwnd: HWND, wr: RECT) -> bool {
         let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let (x, y) = (r.right - (12.0 * s) as i32, r.top.max(0) + (8.0 * s) as i32);
         let lp = ((((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF)) as isize;
-        let mut res = 0usize;
-        let ok = SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lp), SMTO_ABORTIFHUNG, 100, Some(&mut res));
-        ok.0 != 0 && HT_BUTTONS.contains(&res)
+        let ask = |w: HWND| {
+            let mut res = 0usize;
+            let ok = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), LPARAM(lp), SMTO_ABORTIFHUNG, 100, Some(&mut res));
+            ok.0 != 0 && HT_BUTTONS.contains(&res)
+        };
+        if ask(hwnd) {
+            return true;
+        }
+        let mut child = GetWindow(hwnd, GW_CHILD).ok();
+        for _ in 0..16 {
+            let Some(c) = child else { break };
+            let mut cr = RECT::default();
+            if IsWindowVisible(c).as_bool()
+                && GetWindowRect(c, &mut cr).is_ok()
+                && (cr.left..cr.right).contains(&x)
+                && (cr.top..cr.bottom).contains(&y)
+                && ask(c)
+            {
+                return true;
+            }
+            child = GetWindow(c, GW_HWNDNEXT).ok();
+        }
+        false
     }
 }
 

@@ -239,6 +239,7 @@ unsafe extern "system" {
     pub fn RemovePropW(hwnd: Hwnd, name: *const u16) -> Handle;
     pub fn RegisterWindowMessageW(name: *const u16) -> u32;
     pub fn SendMessageW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> isize;
+    pub fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize, flags: u32, ms: u32, res: *mut usize) -> isize;
     pub fn PostMessageW(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> i32;
     pub fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     pub fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
@@ -487,6 +488,9 @@ pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
 pub const GA_ROOT: u32 = 2;
 pub const GA_ROOTOWNER: u32 = 3;
 pub const GW_OWNER: u32 = 4;
+pub const GW_CHILD: u32 = 5;
+pub const GW_HWNDNEXT: u32 = 2;
+pub const SMTO_ABORTIFHUNG: u32 = 2;
 pub const GW_HWNDPREV: u32 = 3;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const OBJID_MENU: i32 = -3;
@@ -497,6 +501,7 @@ pub const TME_LEAVE: u32 = 2;
 pub const IDC_ARROW: usize = 32512;
 
 // DWM e tema
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 pub const DWMWA_CLOAK: u32 = 13;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;

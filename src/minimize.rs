@@ -14,8 +14,9 @@ use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,7 +25,9 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
+
+use crate::macbuttons::shared::{BAR_CLASS_W, HIT_MSG_W};
 
 const WM_CAPTURE: u32 = WM_APP + 1;
 const TIMER_PENDING: usize = 1;
@@ -179,7 +182,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
             let lparam = LPARAM((pt.x as u16 as isize) | ((pt.y as u16 as isize) << 16));
             let mut hit = 0usize;
-            if !root.is_invalid()
+            if let Some(owner) = mac_min_button(root, lparam) {
+                let _ = PostMessageW(Some(overlay()), WM_CAPTURE, WPARAM(owner.0 as usize), LPARAM(0));
+            } else if !root.is_invalid()
                 && SendMessageTimeoutW(root, WM_NCHITTEST, WPARAM(0), lparam, SMTO_ABORTIFHUNG, 30, Some(&mut hit)).0 != 0
                 && (hit == HTMINBUTTON as usize
                     // Explorador do Windows 11 (barra com abas numa janela-filha) responde
@@ -190,6 +195,29 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+/// Bolinha amarela dos botões Mac: a sobreposta é uma janela à parte, dona do clique. Ela
+/// mesma diz que círculo há no ponto (2 = minimizar); a foto é da janela dona dela.
+unsafe fn mac_min_button(w: HWND, lp: LPARAM) -> Option<HWND> {
+    static HIT: AtomicU32 = AtomicU32::new(0);
+    unsafe {
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(w, &mut class) as usize;
+        if n == 0 || class[..n] != BAR_CLASS_W[..BAR_CLASS_W.len() - 1] {
+            return None;
+        }
+        let mut msg = HIT.load(Ordering::Relaxed);
+        if msg == 0 {
+            msg = RegisterWindowMessageW(PCWSTR(HIT_MSG_W.as_ptr()));
+            HIT.store(msg, Ordering::Relaxed);
+        }
+        let mut res = 0usize;
+        if SendMessageTimeoutW(w, msg, WPARAM(0), lp, SMTO_ABORTIFHUNG, 30, Some(&mut res)).0 == 0 || res != 2 {
+            return None;
+        }
+        GetWindow(w, GW_OWNER).ok()
     }
 }
 
@@ -295,10 +323,53 @@ unsafe fn snapshot(hwnd: HWND) -> Option<Shot> {
         if !ok {
             return None;
         }
+        add_mac_bars(hwnd, r, &mut px, w);
         if !IsZoomed(hwnd).as_bool() {
             round_corners(&mut px, w, h, 8.0 * GetDpiForWindow(hwnd) as f32 / 96.0);
         }
         Some(Shot { hwnd, w, h, px, rect: r })
+    }
+}
+
+/// Botões Mac: a sobreposta é outra janela e não sai no PrintWindow. O pedaço dela é copiado
+/// da tela por cima da foto (só se nenhuma outra janela a cobre).
+unsafe fn add_mac_bars(hwnd: HWND, r: RECT, px: &mut [u32], w: usize) {
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOTOWNER);
+        let mut bar = None;
+        for _ in 0..64 {
+            let Ok(b) = FindWindowExW(None, bar, PCWSTR(BAR_CLASS_W.as_ptr()), PCWSTR::null()) else { break };
+            bar = Some(b);
+            let mut br = RECT::default();
+            if GetWindow(b, GW_OWNER).ok() != Some(hwnd) || !IsWindowVisible(b).as_bool() || GetWindowRect(b, &mut br).is_err() {
+                continue;
+            }
+            let c = POINT { x: (br.left + br.right) / 2, y: (br.top + br.bottom) / 2 };
+            if GetAncestor(WindowFromPoint(c), GA_ROOTOWNER) != root {
+                continue;
+            }
+            let (l, t) = (br.left.max(r.left), br.top.max(r.top));
+            let (rr, bb) = (br.right.min(r.right), br.bottom.min(r.bottom));
+            if rr <= l || bb <= t {
+                continue;
+            }
+            let (bw, bh) = ((rr - l) as usize, (bb - t) as usize);
+            let Some((dc, dib, bits)) = new_dib(bw, bh) else { continue };
+            let screen = GetDC(None);
+            let ok = BitBlt(dc, 0, 0, bw as i32, bh as i32, Some(screen), l, t, SRCCOPY | CAPTUREBLT).is_ok();
+            ReleaseDC(None, screen);
+            if ok {
+                let src = std::slice::from_raw_parts(bits, bw * bh);
+                let (ox, oy) = ((l - r.left) as usize, (t - r.top) as usize);
+                for y in 0..bh {
+                    let dst = &mut px[(oy + y) * w + ox..][..bw];
+                    for (d, &s) in dst.iter_mut().zip(&src[y * bw..][..bw]) {
+                        *d = s | 0xFF00_0000;
+                    }
+                }
+            }
+            free_dib(dc, dib);
+        }
     }
 }
 

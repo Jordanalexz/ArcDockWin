@@ -52,6 +52,8 @@ pub struct WinState {
     pub probed: RECT,
     /// Modo cobrir: a última sondagem não achou os botões (a sobreposta fica escondida).
     pub missing: bool,
+    /// Sondagens seguidas que falharam (o programa pode demorar a refazer a barra).
+    pub retries: u8,
     pub probe_pending: bool,
     /// Janela sobreposta (nula depois de destruída).
     pub bar: Hwnd,
@@ -279,6 +281,7 @@ fn new_state(hwnd: Hwnd, style: u32, tool: bool, gpu: bool) -> WinState {
         poff: RECT::default(),
         probed: RECT::default(),
         missing: false,
+        retries: 0,
         probe_pending: false,
         bar: null_mut(),
         orig_style: style,
@@ -350,9 +353,17 @@ unsafe fn treat_patch(hwnd: Hwnd, found: &crate::patch::Found) {
             return;
         }
         SetPropW(hwnd, PROP_W.as_ptr(), crate::module());
+        no_transitions(hwnd, true);
         crate::bar::create(st);
         sync(st);
     }
+}
+
+/// Sem a animação do Windows ao ampliar, restaurar e minimizar: a sobreposta é outra janela
+/// e ficaria para trás (escondida ou no lugar antigo) enquanto a do programa anima. O
+/// minimizar ganha a animação do dock, que fotografa a janela junto com a sobreposta.
+unsafe fn no_transitions(hwnd: Hwnd, on: bool) {
+    unsafe { set_dword(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, on as u32) };
 }
 
 /// Modo cobrir: sonda de novo (agendada depois de mudar de tamanho).
@@ -365,8 +376,18 @@ pub unsafe fn reprobe(st: *mut WinState) {
         let hwnd = (*st).hwnd;
         let v = crate::patch::visible(hwnd);
         match (crate::patch::probe(hwnd), v) {
-            (Some(f), Some(v)) => set_found(st, &f, v),
+            (Some(f), Some(v)) => {
+                (*st).retries = 0;
+                set_found(st, &f, v);
+            }
+            // O programa pode ainda estar refazendo a barra: tenta de novo antes de desistir,
+            // com a sobreposta onde estava (presa à borda direita).
+            _ if (*st).retries < 5 => {
+                (*st).retries += 1;
+                schedule_probe(st);
+            }
             (_, v) => {
+                (*st).retries = 0;
                 (*st).missing = true;
                 if let Some(v) = v {
                     (*st).probed = v;
@@ -425,6 +446,7 @@ unsafe fn treat(hwnd: Hwnd, style: u32, tool: bool, gpu: bool, mozilla: bool) {
             (*st).dropshadow = true;
         }
         set_dword(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+        no_transitions(hwnd, true);
         (*st).title = read_title(hwnd);
         crate::color::apply(st, crate::color::initial((*st).tool));
         SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -775,6 +797,7 @@ pub unsafe fn undo(st: *mut WinState) {
             DestroyWindow(bar);
             (*st).bar = null_mut();
         }
+        no_transitions(hwnd, false);
         if (*st).patch {
             RemovePropW(hwnd, PROP_W.as_ptr());
             RemoveWindowSubclass(hwnd, subclass_proc, SUBCLASS_ID);
