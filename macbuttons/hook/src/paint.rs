@@ -287,10 +287,13 @@ fn draw(st: &mut WinState) {
         // Modo cobrir: fundo opaco por cima dos botões do programa; o canto de cima à direita
         // acompanha o arredondado da janela (8 px no Windows 11), menos maximizada.
         fill_corner(px, w, h, rgb(color), if square { 0.0 } else { 8.0 * s });
-        if let Some(edge) = st.edge {
-            let start = ((h - 1).max(0) * w) as usize;
-            for p in px.iter_mut().skip(start).take(w as usize) {
-                over(p, rgb(edge), 1.0);
+        let rows = crate::win::EDGE_ROWS as i32;
+        for (i, edge) in st.edge.iter().enumerate() {
+            let y = h - rows + i as i32;
+            if let (Some(c), true) = (edge, y >= 0) {
+                for p in px.iter_mut().skip((y * w) as usize).take(w as usize) {
+                    over(p, rgb(*c), 1.0);
+                }
             }
         }
     } else if gpu {
