@@ -102,7 +102,23 @@ pub unsafe fn probe(hwnd: Hwnd) -> Option<Found> {
         let s = crate::win::scale_of(hwnd);
         let step = (s as i32).max(1);
         let y = v.top + (8.0 * s) as i32;
-        let hwnd = source(hwnd, v.right - (12.0 * s) as i32, y)?;
+        let src = source(hwnd, v.right - (12.0 * s) as i32, y)?;
+        // Filha que responde pelos botões (Teams, Terminal): só vale dentro dela. A do Terminal
+        // diz "fechar" em qualquer altura, até bem abaixo da barra.
+        let v = if src == hwnd {
+            v
+        } else {
+            let mut c = RECT::default();
+            if GetWindowRect(src, &mut c) == 0 {
+                return None;
+            }
+            let r = RECT { left: v.left.max(c.left), top: v.top.max(c.top), right: v.right.min(c.right), bottom: v.bottom.min(c.bottom) };
+            if r.width() <= 0 || r.height() <= 0 {
+                return None;
+            }
+            r
+        };
+        let hwnd = src;
         // O primeiro botão tem de estar colado à direita (no máximo 24 pt da borda).
         let first_limit = v.right - (24.0 * s) as i32;
         let mut x = v.right - 1;
@@ -147,7 +163,7 @@ pub unsafe fn probe(hwnd: Hwnd) -> Option<Found> {
         }
         let mut bottom = y;
         let lim = y + (80.0 * s) as i32;
-        while bottom < lim && is_button(hit(hwnd, cx, bottom + 1)) {
+        while bottom < lim && bottom + 1 < v.bottom && is_button(hit(hwnd, cx, bottom + 1)) {
             bottom += 1;
         }
         let rect = RECT { left, top, right, bottom: bottom + 1 };

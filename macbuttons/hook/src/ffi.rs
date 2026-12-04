@@ -520,6 +520,7 @@ pub const WTNCA_HIDE: u32 = 0x1 | 0x2 | 0x4;
 // GDI
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const CAPTUREBLT: u32 = 0x4000_0000;
 pub const ULW_ALPHA: u32 = 2;
 pub const AC_SRC_ALPHA: u8 = 1;
 pub const TRANSPARENT: i32 = 1;

@@ -350,11 +350,20 @@ unsafe fn sample(st: *mut WinState, screen: bool) -> Option<u32> {
 unsafe fn sample_patch(st: *mut WinState) -> Option<u32> {
     unsafe {
         let r = (*st).rect;
-        let w = r.width();
-        if w < 16 || r.height() < 10 {
+        if r.width() < 16 || r.height() < 10 {
             return None;
         }
-        let under = WindowFromPoint(POINT { x: r.left + w / 2, y: r.top + 3 });
+        // Janela desenhada só por composição (Terminal, apps WinUI): a cópia comum da tela a
+        // pula e devolve o que está atrás. Aí lê uma faixa logo à esquerda da sobreposta, com
+        // as camadas (a sobreposta não está nela).
+        let composed = GetWindowLongW((*st).hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP != 0;
+        let (left, w, rop) = if composed {
+            let w = ((48.0 * crate::win::scale_of((*st).hwnd)) as i32).max(16);
+            (r.left - 2 - w, w, SRCCOPY | CAPTUREBLT)
+        } else {
+            (r.left, r.width(), SRCCOPY)
+        };
+        let under = WindowFromPoint(POINT { x: left + w / 2, y: r.top + 3 });
         if under.is_null() || GetAncestor(under, GA_ROOTOWNER) != (*st).hwnd || !(*st).sample.ensure(w, 4) {
             return None;
         }
@@ -362,7 +371,7 @@ unsafe fn sample_patch(st: *mut WinState) -> Option<u32> {
         if dc.is_null() {
             return None;
         }
-        let ok = BitBlt((*st).sample.dc, 0, 0, w, 4, dc, r.left, r.top + 2, SRCCOPY);
+        let ok = BitBlt((*st).sample.dc, 0, 0, w, 4, dc, left, r.top + 2, rop);
         ReleaseDC(null_mut(), dc);
         GdiFlush();
         if ok == 0 {
