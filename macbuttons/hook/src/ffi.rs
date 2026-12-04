@@ -511,6 +511,7 @@ pub const ULW_ALPHA: u32 = 2;
 pub const AC_SRC_ALPHA: u8 = 1;
 pub const TRANSPARENT: i32 = 1;
 pub const ANTIALIASED_QUALITY: u32 = 4;
+pub const CLEARTYPE_QUALITY: u32 = 5;
 pub const DEFAULT_CHARSET: u32 = 1;
 pub const DT_CENTER: u32 = 0x1;
 pub const DT_VCENTER: u32 = 0x4;

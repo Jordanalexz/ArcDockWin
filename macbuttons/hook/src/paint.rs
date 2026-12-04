@@ -179,7 +179,7 @@ impl Font {
                 *d = b as u16;
             }
             let f = unsafe {
-                CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, name.as_ptr())
+                CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, name.as_ptr())
             };
             if f.is_null() {
                 continue;
@@ -414,11 +414,20 @@ fn title(st: &mut WinState, dark: bool) {
     if font.is_null() {
         return;
     }
-    st.text.pixels().fill(0);
+    // O texto é desenhado já na cor final, sobre a cor da barra: a barra nativa tem exatamente
+    // essa cor (DWMWA_CAPTION_COLOR), então os pixels do texto podem ir opacos. Usar o brilho de
+    // um texto branco sobre preto como alfa engordava e serrilhava as letras escuras (o GDI
+    // suaviza com gama, não em linear) e não deixava usar ClearType.
+    let bg = st.color & 0x00FF_FFFF;
+    let (br, bgr, bb) = (((bg >> 16) & 0xFF) as f32, ((bg >> 8) & 0xFF) as f32, (bg & 0xFF) as f32);
+    let mix = |c: f32, b: f32| (c * alpha + b * (1.0 - alpha) + 0.5).clamp(0.0, 255.0) as u32;
+    let (tr, tg, tb) = (mix(color.0, br), mix(color.1, bgr), mix(color.2, bb));
+    st.text.pixels().fill(bg);
     unsafe {
         let old = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, 0x00FF_FFFF);
+        // COLORREF é 0x00BBGGRR.
+        SetTextColor(dc, (tb << 16) | (tg << 8) | tr);
         let mut rc = RECT { left: 0, top: 0, right: tw, bottom: h };
         DrawTextW(
             dc,
@@ -435,12 +444,13 @@ fn title(st: &mut WinState, dark: bool) {
     for y in 0..h {
         for x in 0..tw {
             let Some(&t) = text.get((y * tw + x) as usize) else { continue };
-            let cov = (t & 0xFF).max((t >> 8) & 0xFF).max((t >> 16) & 0xFF) as f32 / 255.0;
-            if cov <= 0.0 {
+            let t = t & 0x00FF_FFFF;
+            // Só os pixels que o texto tocou; o resto continua transparente.
+            if t == bg {
                 continue;
             }
             if let Some(p) = px.get_mut((y * w + x + margin) as usize) {
-                over(p, color, alpha * cov);
+                *p = 0xFF00_0000 | t;
             }
         }
     }
