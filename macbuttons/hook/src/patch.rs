@@ -118,6 +118,7 @@ pub unsafe fn probe(hwnd: Hwnd) -> Option<Found> {
             }
             r
         };
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let hwnd = src;
         // O primeiro botão tem de estar colado à direita (no máximo 24 pt da borda).
         let first_limit = v.right - (24.0 * s) as i32;
@@ -153,7 +154,9 @@ pub unsafe fn probe(hwnd: Hwnd) -> Option<Found> {
             gap = 0;
             x -= step;
         }
-        if !close {
+        // Só o fechar numa janela que diz ter minimizar ou ampliar: o programa ainda está
+        // refazendo a barra (Electron, ao abrir um painel). Tenta de novo depois.
+        if !close || (!min && !max && style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) != 0) {
             return None;
         }
         let cx = first - (6.0 * s) as i32;

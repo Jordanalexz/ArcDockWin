@@ -360,16 +360,12 @@ unsafe fn sample_patch(st: *mut WinState) -> Option<(u32, [Option<u32>; win::EDG
         if r.width() < 16 || r.height() < 10 {
             return None;
         }
-        // Janela desenhada só por composição (Terminal, apps WinUI): a cópia comum da tela a
-        // pula e devolve o que está atrás. Aí lê uma faixa logo à esquerda da sobreposta, com
-        // as camadas (a sobreposta não está nela).
-        let composed = GetWindowLongW((*st).hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP != 0;
-        let (left, w, rop) = if composed {
-            let w = ((48.0 * crate::win::scale_of((*st).hwnd)) as i32).max(16);
-            (r.left - 2 - w, w, SRCCOPY | CAPTUREBLT)
-        } else {
-            (r.left, r.width(), SRCCOPY)
-        };
+        // Programas de barra própria desenham por composição (WebView2, WinUI, Terminal): a
+        // cópia comum da tela os pula e devolve o que está atrás deles. A leitura é feita com
+        // as camadas, numa faixa logo à esquerda da sobreposta (que não entra nela); as linhas
+        // de cima da barra ficam livres de ícones na prática.
+        let w = ((48.0 * crate::win::scale_of((*st).hwnd)) as i32).max(16);
+        let (left, rop) = (r.left - 2 - w, SRCCOPY | CAPTUREBLT);
         let under = WindowFromPoint(POINT { x: left + w / 2, y: r.top + 3 });
         if under.is_null() || GetAncestor(under, GA_ROOTOWNER) != (*st).hwnd || !(*st).sample.ensure(w, 4 + win::EDGE_ROWS as i32) {
             return None;
