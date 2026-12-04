@@ -276,10 +276,16 @@ pub unsafe fn read(st: *mut WinState) {
                 return;
             }
             (*st).last_screen = now();
-            let Some(c) = sample_patch(st) else { return };
+            let Some((c, edge)) = sample_patch(st) else { return };
             (*st).color_read = true;
+            if edge != (*st).edge {
+                (*st).edge = edge;
+                (*st).dirty = true;
+            }
             if c != (*st).color {
                 apply(st, c);
+            }
+            if (*st).dirty {
                 win::sync(st);
             }
             return;
@@ -347,7 +353,8 @@ unsafe fn sample(st: *mut WinState, screen: bool) -> Option<u32> {
 /// Modo cobrir: a cor dos botões do programa, debaixo da sobreposta (a cópia da tela sem
 /// `CAPTUREBLT` não inclui janelas em camadas), numa faixa de 4 px perto do topo, longe dos
 /// símbolos. Só se o pedaço estiver à vista: nada de outra janela por cima.
-unsafe fn sample_patch(st: *mut WinState) -> Option<u32> {
+/// Cor da barra e, se for diferente, a da última linha (separação embaixo da barra).
+unsafe fn sample_patch(st: *mut WinState) -> Option<(u32, Option<u32>)> {
     unsafe {
         let r = (*st).rect;
         if r.width() < 16 || r.height() < 10 {
@@ -364,20 +371,36 @@ unsafe fn sample_patch(st: *mut WinState) -> Option<u32> {
             (r.left, r.width(), SRCCOPY)
         };
         let under = WindowFromPoint(POINT { x: left + w / 2, y: r.top + 3 });
-        if under.is_null() || GetAncestor(under, GA_ROOTOWNER) != (*st).hwnd || !(*st).sample.ensure(w, 4) {
+        if under.is_null() || GetAncestor(under, GA_ROOTOWNER) != (*st).hwnd || !(*st).sample.ensure(w, 5) {
             return None;
         }
         let dc = GetDC(null_mut());
         if dc.is_null() {
             return None;
         }
-        let ok = BitBlt((*st).sample.dc, 0, 0, w, 4, dc, left, r.top + 2, rop);
+        let ok = BitBlt((*st).sample.dc, 0, 0, w, 4, dc, left, r.top + 2, rop) != 0
+            && BitBlt((*st).sample.dc, 0, 4, w, 1, dc, left, r.bottom - 1, rop) != 0;
         ReleaseDC(null_mut(), dc);
         GdiFlush();
-        if ok == 0 {
+        if !ok {
             return None;
         }
-        mode((*st).sample.pixels(), w, 0, w)
+        let px = (*st).sample.pixels();
+        let color = mode(px, w, 0, w)?;
+        // Última linha: a cor que mais aparece nela (do meio da faixa).
+        let row = px.get((4 * w) as usize..(5 * w) as usize)?;
+        let (a, b) = (w as usize / 10, w as usize - w as usize / 10);
+        let mut best = (color, 0usize);
+        for &v in row.get(a..b)? {
+            let v = v & 0xFF_FFFF;
+            let n = row[a..b].iter().filter(|&&x| x & 0xFF_FFFF == v).count();
+            if n > best.1 {
+                best = (v, n);
+            }
+        }
+        // Só conta se for a maioria da linha (senão é conteúdo, não separação).
+        let edge = (best.0 != color && best.1 * 2 > b - a).then_some(best.0);
+        Some((color, edge))
     }
 }
 

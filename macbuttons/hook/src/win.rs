@@ -66,6 +66,9 @@ pub struct WinState {
     pub gpu: bool,
     /// Cor da barra (0x00RRGGBB).
     pub color: u32,
+    /// Modo cobrir: linha de separação na base da barra do programa, se tiver outra cor
+    /// (Terminal do Windows). A sobreposta cobre essa linha e a redesenha.
+    pub edge: Option<u32>,
     /// Última cor lida (para gravar só quando duas leituras concordam); `u32::MAX` = nenhuma.
     pub last_read: u32,
     pub color_read: bool,
@@ -290,6 +293,7 @@ fn new_state(hwnd: Hwnd, style: u32, tool: bool, gpu: bool) -> WinState {
         tool,
         gpu,
         color: 0,
+        edge: None,
         last_read: u32::MAX,
         color_read: false,
         settings: crate::color::version(),
